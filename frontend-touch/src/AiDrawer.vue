@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   checkAiHealth, confirmAiSuggestion, fetchAiPresets, fetchAiStatus, joinAiTeammate, leaveAiTeammate,
   resyncAiTeammate, sendAiChat, setAiMode, subscribeAiEvents, type AiPlayMode, type AiPresetDeck,
@@ -9,7 +9,9 @@ import { messageFor } from './api'
 import type { TurnLog } from './turnLog'
 
 const props = defineProps<{ gameId: string; turns: TurnLog[] }>()
+const emit = defineEmits<{ status: [value: AiSessionStatus | null] }>()
 const status = ref<AiSessionStatus | null>(null)
+watch(status, (value) => emit('status', value))
 const presets = ref<AiPresetDeck[]>([])
 const preset = ref('auto')
 const service = ref<'checking' | 'offline' | 'ready'>('checking')

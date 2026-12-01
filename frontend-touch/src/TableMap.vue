@@ -4,9 +4,11 @@ import CardArt from './CardArt.vue'
 import { type CardCatalog, type CardRef } from './cards'
 import { boardCard, fixedValue, titleFor, tokensOf } from './table'
 import { items, list, num, obj, str, type Wire } from './wire'
+import { mapCoordinates } from './scenarioLayouts'
 
-const props = defineProps<{ game: Wire; catalog: CardCatalog; activeId: string; actionable: Set<string> }>()
-const emit = defineEmits<{ inspect: [card: CardRef] }>()
+type MapAction = { index: number; label: string }
+const props = defineProps<{ game: Wire; catalog: CardCatalog; activeId: string; actions: ReadonlyMap<string, MapAction[]>; pending: boolean }>()
+const emit = defineEmits<{ inspect: [card: CardRef]; choose: [index: number]; actions: [card: CardRef, anchor: HTMLElement] }>()
 const viewport = ref<HTMLElement>()
 const scale = ref(1)
 const pan = ref({ x: 0, y: 0 })
@@ -18,15 +20,12 @@ let resizeObserver: ResizeObserver
 const investigators = computed(() => items(props.game.investigators))
 const enemies = computed(() => items(props.game.enemies))
 const nodes = computed(() => {
-  const locations = items(props.game.locations)
-  const columns = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(locations.length))))
-  return locations.flatMap((location, index) => {
+  const locations = items(props.game.locations).flatMap((location) => {
     const card = boardCard(location, 'location')
-    if (!card) return []
-    const row = Math.floor(index / columns)
-    const rowLength = Math.min(columns, locations.length - row * columns)
-    return [{ location, card, x: (index % columns - (rowLength - 1) / 2) * 245, y: (row - (Math.ceil(locations.length / columns) - 1) / 2) * 230 }]
+    return card ? [{ location, card }] : []
   })
+  const points = mapCoordinates(str(obj(props.game.scenario).id), locations.map(({ card }) => card.code))
+  return locations.map((node, index) => ({ ...node, ...points[index] }))
 })
 const edges = computed(() => {
   const seen = new Set<string>()
@@ -36,7 +35,8 @@ const edges = computed(() => {
     const key = [str(id), str(node.location.id)].sort().join(':')
     if (seen.has(key)) return []
     seen.add(key)
-    return [{ key, from: node, to }]
+    const bend = Math.hypot(node.x - to.x, node.y - to.y) * 0.1
+    return [{ key, path: `M${node.x},${node.y} Q${(node.x + to.x) / 2 + bend},${(node.y + to.y) / 2 - bend} ${to.x},${to.y}` }]
   }))
 })
 function atLocation(entity: Wire, location: unknown): boolean {
@@ -48,7 +48,7 @@ function fit() {
   const width = viewport.value?.clientWidth ?? 640
   const height = viewport.value?.clientHeight ?? 360
   const worldWidth = Math.max(182, ...nodes.value.map(({ x }) => Math.abs(x) * 2 + 190))
-  const worldHeight = Math.max(190, ...nodes.value.map(({ y }) => Math.abs(y) * 2 + 210))
+  const worldHeight = Math.max(200, ...nodes.value.map(({ y }) => Math.abs(y) * 2 + 225))
   scale.value = Math.max(.45, Math.min(1, (width - 30) / worldWidth, (height - 30) / worldHeight))
   pan.value = { x: 0, y: 0 }
 }
@@ -92,6 +92,17 @@ function up(event: PointerEvent) {
 function inspect(card: CardRef) {
   if (!suppressClick) emit('inspect', card)
 }
+function action(card: CardRef, event: MouseEvent) {
+  if ((event.detail && suppressClick) || props.pending) return
+  const choices = props.actions.get(card.id) ?? []
+  if (choices.length === 1) emit('choose', choices[0].index)
+  else if (choices.length) emit('actions', card, event.currentTarget as HTMLElement)
+}
+function actionTitle(card: CardRef) {
+  const choices = props.actions.get(card.id) ?? []
+  const labels = [...new Set(choices.map(({ label }) => label))]
+  return choices.length === 1 ? labels[0] : labels.length > 1 ? labels.slice(0, 3).join(' / ') : `${labels[0]} · ${choices.length}`
+}
 </script>
 
 <template>
@@ -99,24 +110,28 @@ function inspect(card: CardRef) {
     <div ref="viewport" class="map-viewport" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @pointerleave="up">
       <div v-if="!nodes.length" class="map-empty">
         <img src="/seal.svg" alt="" aria-hidden="true"><p>等待调查地点出现</p>
-        <span>继续下方的当前决定，布置调查桌。</span>
+        <span>完成当前决定后，地点会在这里出现。</span>
       </div>
       <div v-else class="map-world" :style="{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`, '--map-target': `${44 / scale}px` }">
         <svg class="map-lines" width="1" height="1" aria-hidden="true">
-          <line v-for="line in edges" :key="line.key" :x1="line.from.x" :y1="line.from.y" :x2="line.to.x" :y2="line.to.y" />
+          <path v-for="line in edges" :key="line.key" :d="line.path" />
         </svg>
         <article v-for="node in nodes" :key="node.card.id" class="location-node" :style="{ left: `${node.x}px`, top: `${node.y}px` }">
-          <button class="location-tile" :class="{ actionable: actionable.has(node.card.id), occupied: investigators.some((i) => i.id === activeId && atLocation(i, node.location.id)) }" @click="inspect(node.card)">
-            <CardArt :card="node.card" :name="titleFor(node.card, catalog)" eager />
+          <button class="location-tile" :class="{ actionable: actions.has(node.card.id), occupied: investigators.some((i) => i.id === activeId && atLocation(i, node.location.id)) }" @click="!$event.detail ? emit('inspect', node.card) : inspect(node.card)">
+            <CardArt :card="node.card" :name="titleFor(node.card, catalog)" type="location" crop eager />
             <strong>{{ titleFor(node.card, catalog) }}</strong>
-            <span class="location-meta">{{ node.location.revealed ? `隐藏值 ${num(node.location.modifiedShroud) ?? fixedValue(node.location.shroud) ?? '—'}` : '未揭示' }} <span v-if="tokensOf(node.location.tokens).Clue">· 线索 {{ tokensOf(node.location.tokens).Clue }}</span></span>
+            <span class="location-meta"><span class="map-shroud">{{ node.location.revealed ? `隐藏 ${num(node.location.modifiedShroud) ?? fixedValue(node.location.shroud) ?? '—'}` : '未揭示' }}</span><span v-if="node.location.revealed" class="map-clue">线索 {{ tokensOf(node.location.tokens).Clue ?? 0 }}</span></span>
           </button>
+          <button v-if="actions.has(node.card.id)" class="map-action map-location-action" :disabled="pending" @click="action(node.card, $event)">{{ actionTitle(node.card) }}</button>
           <div class="map-occupants">
             <template v-for="entity in [...investigators, ...enemies].filter((occupant) => atLocation(occupant, node.location.id))" :key="str(entity.id)">
-              <button v-if="boardCard(entity, '')" class="occupant" :class="{ hostile: enemies.includes(entity), actionable: actionable.has(boardCard(entity, '')!.id) }" @click="inspect(boardCard(entity, '')!)">
-                <CardArt :card="boardCard(entity, '')!" :name="titleFor(boardCard(entity, '')!, catalog)" />
-                <span>{{ titleFor(boardCard(entity, '')!, catalog) }}<small v-if="enemies.includes(entity)"> · {{ tokensOf(entity.tokens).Damage ?? 0 }}/{{ num(entity.modifiedHealth) ?? fixedValue(entity.health) ?? '—' }}</small></span>
-              </button>
+              <div v-if="boardCard(entity, '')" class="map-entity">
+                <button class="occupant" :class="{ hostile: enemies.includes(entity), actionable: actions.has(boardCard(entity, '')!.id) }" :title="titleFor(boardCard(entity, '')!, catalog)" @click="!$event.detail ? emit('inspect', boardCard(entity, '')!) : inspect(boardCard(entity, '')!)">
+                  <CardArt :card="boardCard(entity, '')!" :name="titleFor(boardCard(entity, '')!, catalog)" :type="enemies.includes(entity) ? 'enemy' : 'investigator'" crop eager />
+                  <span v-if="enemies.includes(entity)">{{ titleFor(boardCard(entity, '')!, catalog) }}<small class="map-health">伤害 {{ tokensOf(entity.tokens).Damage ?? 0 }}/{{ num(entity.modifiedHealth) ?? fixedValue(entity.health) ?? '—' }}</small></span>
+                </button>
+                <button v-if="enemies.includes(entity) && actions.has(boardCard(entity, '')!.id)" class="map-action" :disabled="pending" @click="action(boardCard(entity, '')!, $event)">{{ actionTitle(boardCard(entity, '')!) }}</button>
+              </div>
             </template>
           </div>
         </article>
