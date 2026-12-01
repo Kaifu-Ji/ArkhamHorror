@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import CardArt from './CardArt.vue'
 import { type CardCatalog, type CardRef } from './cards'
 import { boardCard, fixedValue, titleFor, tokensOf } from './table'
@@ -14,6 +14,7 @@ const pointers = new Map<number, { x: number; y: number }>()
 let dragged = false
 let suppressClick = false
 let previousDistance = 0
+let resizeObserver: ResizeObserver
 const investigators = computed(() => items(props.game.investigators))
 const enemies = computed(() => items(props.game.enemies))
 const nodes = computed(() => {
@@ -52,6 +53,11 @@ function fit() {
   pan.value = { x: 0, y: 0 }
 }
 watch(() => nodes.value.map((node) => node.location.id).join(), fit, { flush: 'post' })
+onMounted(() => {
+  resizeObserver = new ResizeObserver(fit)
+  if (viewport.value) resizeObserver.observe(viewport.value)
+})
+onUnmounted(() => resizeObserver?.disconnect())
 function zoom(factor: number) { scale.value = Math.min(2.4, Math.max(.4, scale.value * factor)) }
 function down(event: PointerEvent) {
   if (event.button !== 0) return

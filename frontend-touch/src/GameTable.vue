@@ -10,6 +10,8 @@ import { boardCard, choiceCard, choiceLabel, findRef, localizedParagraphs, logLi
 import { amountAnswer, amountsValid, answer, chaosName, deckAnswer, gameData, gameSession, items, list, num, obj, questionModel, skills, starters, str, tag, type Deck, type Wire } from './wire'
 import CardArt from './CardArt.vue'
 import TableMap from './TableMap.vue'
+import TrayCard from './TrayCard.vue'
+import { dropZone, type DropZone } from './cardGesture'
 
 const props = defineProps<{ gameId: string; token: string; catalog: CardCatalog; decks: Deck[] }>()
 defineEmits<{ home: [] }>()
@@ -26,7 +28,8 @@ const additions = ref<string[]>([])
 const zone = ref<'hand' | 'assets' | 'threat'>('hand')
 const expanded = ref(false)
 const dialog = ref<HTMLDialogElement>()
-const panel = ref<'card' | 'read' | 'chaos' | 'log' | 'menu' | 'ai'>('menu')
+let backdropPressed = false
+const panel = ref<'card' | 'card-actions' | 'read' | 'chaos' | 'log' | 'menu' | 'ai'>('menu')
 const inspected = shallowRef<CardRef>()
 const flipped = ref(false)
 const aiStatus = ref('正在检查队友服务…')
@@ -34,6 +37,11 @@ const localeError = ref('')
 const baseLocale = { ...baseLabels, label: choiceLabels }
 const locale = shallowRef<Record<string, unknown>>(baseLocale)
 const amounts = ref<Record<string, number>>({})
+const showDecisions = ref(false)
+const showCardChoices = ref(false)
+const actionZone = ref<DropZone>()
+const drag = shallowRef<{ card: CardRef; x: number; y: number; question: string }>()
+const dropLabels: Record<DropZone, string> = { asset: '打出到支援区', event: '打出事件', commit: '投入当前检定' }
 let stop: (() => void) | undefined
 let alive = true
 let liveVersion = 0
@@ -143,10 +151,29 @@ const log = computed(() => [...list(board.value.log).map(logLine), ...additions.
 const story = computed(() => localizedParagraphs(q.value.q.flavorText, translate))
 const storyTitle = computed(() => translate(str(obj(q.value.q.flavorText).title)) || '调查记录')
 const choices = computed(() => q.value.choices.map((choice) => ({
-  ...choice, title: choiceLabel(choice, board.value, props.catalog, translate), card: choiceCard(choice, board.value), kind: tag(choice),
+  ...choice, title: choiceLabel(choice, board.value, props.catalog, translate), card: choiceCard(choice, board.value), kind: tag(choice), tooltip: str(obj(choice).tooltip),
 })))
 const skillChoices = computed(() => choices.value.filter((choice) => ['StartSkillTestButton', 'SkillTestApplyResultsButton'].includes(choice.kind)))
 const quickChoice = computed(() => choices.value.find((choice) => ['EndTurnButton', 'SkipTriggersButton'].includes(choice.kind)))
+const questionKey = computed(() => `${board.value.scenarioSteps}:${playerId.value}:${JSON.stringify(questions.value[playerId.value])}`)
+const handIds = computed(() => new Set(refs(list(active.value?.hand)).map((card) => card.id)))
+const ordinaryWindow = computed(() => Boolean(['PlayerWindowChooseOne', 'WindowChooseOne'].includes(q.value.kind)
+  && !q.value.heading && !q.value.cost && !test.value.id && active.value && !q.value.cards.length && !focused.value.length))
+const compactDecision = computed(() => !showDecisions.value && (ordinaryWindow.value || (!q.value.kind && !test.value.id)))
+const choiceRows = computed(() => choices.value.filter((choice) => choice !== quickChoice.value && !skillChoices.value.includes(choice)))
+const isHandChoice = (choice: typeof choices.value[number]) => choice.card && handIds.value.has(choice.card.id)
+const filteredChoices = computed(() => showCardChoices.value || !ordinaryWindow.value ? choiceRows.value : choiceRows.value.filter((choice) => !isHandChoice(choice)))
+const handChoiceCount = computed(() => choiceRows.value.filter(isHandChoice).length)
+const supplyOptions = computed(() => q.value.kind === 'PickSupplies' ? choices.value.filter((choice) => choice.index !== 0) : [])
+const supplyCounts = computed(() => [...list(q.value.q.chosenSupplies).reduce<Map<string, number>>((acc, item) => {
+  const name = str(item); if (name) acc.set(name, (acc.get(name) ?? 0) + 1)
+  return acc
+}, new Map())])
+function supplyName(name: string) {
+  const key = `theForgottenAge.supplies.${name.charAt(0).toLowerCase()}${name.slice(1)}.name`
+  const translated = translate(key)
+  return translated === key ? name : translated
+}
 const actionable = computed(() => new Set(choices.value.flatMap((choice) => choice.card ? [choice.card.id, str(choice.card.entity?.id)] : [])))
 const liveInspected = computed(() => {
   const card = inspected.value
@@ -161,13 +188,43 @@ const inspectorChoices = computed(() => liveInspected.value && !liveInspected.va
   const card = liveInspected.value!
   return choice.card && (choice.card.id === card.id || (choice.card.id === choice.card.code && choice.card.code === card.code) || choice.card.id === card.entity?.id)
 }) : [])
+const zoneChoices = computed(() => actionZone.value && liveInspected.value
+  ? dropOptions(liveInspected.value).filter((option) => option.zone === actionZone.value).map((option) => option.choice)
+  : inspectorChoices.value)
+const dropTargets = computed(() => drag.value ? [...new Set(dropOptions(drag.value.card).map((option) => option.zone))] : [])
+
+function dropOptions(card: CardRef) {
+  if (!handIds.value.has(card.id) || card.facedown || pending.value) return []
+  const type = translatedCard(props.catalog, card.code)?.type_code
+  return choices.value.flatMap((choice) => {
+    const zone = choice.card?.id === card.id ? dropZone(choice, type) : undefined
+    return zone ? [{ zone, choice }] : []
+  })
+}
+function dragCard(card: CardRef, point: { x: number; y: number }) {
+  if (!drag.value && (zone.value !== 'hand' || !dropOptions(card).length)) return
+  if (drag.value && drag.value.card.id !== card.id) return
+  drag.value = { card, ...point, question: drag.value?.question ?? questionKey.value }
+}
+function cancelDrag() { drag.value = undefined }
+function dropCard(point: { x: number; y: number }) {
+  const current = drag.value
+  cancelDrag()
+  if (!current || current.question !== questionKey.value) return
+  const target = document.elementFromPoint(point.x, point.y)?.closest<HTMLElement>('[data-drop-zone]')?.dataset.dropZone
+  const options = dropOptions(current.card).filter((option) => option.zone === target)
+  if (options.length === 1) void choose(options[0].choice.index)
+  else if (options.length > 1) showCardActions(current.card, options[0].zone)
+}
+watch(questionKey, () => { cancelDrag(); showCardChoices.value = false })
+watch(ordinaryWindow, (ordinary) => { if (ordinary) showDecisions.value = false })
 
 function translate(input: string): string {
   const assignment = /^Assign (\d+) (damage|horror)$/i.exec(input)
   if (assignment) return `分配 ${assignment[1]} 点${assignment[2].toLowerCase() === 'damage' ? '伤害' : '恐惧'}`
   const direct = str(locale.value[input])
   if (direct) return direct
-  return input.replace(/\$([A-Za-z][\w-]*(?:\.[\w-]+)*)|\b([A-Za-z][\w-]*(?:\.[\w-]+)+)/g, (original, explicit: string | undefined, implicit: string | undefined) => {
+  return input.replace(/(?:\$|@:)([A-Za-z][\w-]*(?:\.[\w-]+)*)|\b([A-Za-z][\w-]*(?:\.[\w-]+)+)/g, (original, explicit: string | undefined, implicit: string | undefined) => {
     let value: unknown = locale.value
     for (const key of (explicit || implicit || '').split('.')) value = obj(value)[key]
     return str(value) || original
@@ -194,7 +251,7 @@ async function loadLocale(file: string, known: Set<string>) {
   }
   return pending
 }
-watch(() => JSON.stringify([q.value.heading, q.value.q.flavorText, q.value.choices]), async (raw, _, onCleanup) => {
+watch(() => JSON.stringify([q.value.heading, q.value.q.flavorText, q.value.choices, q.value.kind === 'PickSupplies' ? '$theForgottenAge.supplies.chosen' : '']), async (raw, _, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
   const scopes = new Map<string, Set<string>>()
@@ -221,12 +278,17 @@ watch(() => `${board.value.scenarioSteps}:${playerId.value}`, () => {
   else if (panel.value === 'read') dialog.value?.close()
 })
 async function show(next: typeof panel.value) {
+  backdropPressed = false
   panel.value = next
   await nextTick()
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   if (next === 'ai') void checkAi()
 }
 function inspect(card: CardRef) { inspected.value = card; flipped.value = card.back === true; void show('card') }
+function showCardActions(card: CardRef, target?: DropZone) {
+  inspected.value = card; flipped.value = card.back === true; actionZone.value = target
+  void show('card-actions')
+}
 async function checkAi() {
   aiStatus.value = '正在检查队友服务…'
   try {
@@ -271,7 +333,7 @@ async function request(payload: unknown, suffix = '') {
 function choose(index: number) {
   const version = num(board.value.scenarioSteps)
   if (version === null || !playerId.value || !choices.value.some((choice) => choice.index === index)) return
-  if (panel.value === 'card') dialog.value?.close()
+  if (panel.value === 'card' || panel.value === 'card-actions') dialog.value?.close()
   return request(answer(index, playerId.value, version))
 }
 function submitAmounts() {
@@ -312,9 +374,19 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
       </div>
     </header>
     <p v-if="error" class="table-error error" role="alert">{{ error }} <button class="quiet" @click="error = ''">关闭</button></p>
-    <div class="play-space">
-      <TableMap :game="game" :catalog="catalog" :active-id="str(active?.id)" :actionable="actionable" @inspect="inspect" />
-      <aside class="decision" aria-label="当前决定">
+    <div class="play-space" :class="{ 'has-decision': !compactDecision }">
+      <div class="map-stage">
+        <TableMap :game="game" :catalog="catalog" :active-id="str(active?.id)" :actionable="actionable" @inspect="inspect" />
+        <div v-if="dropTargets.length" class="drop-targets" aria-hidden="true">
+          <div v-for="target in dropTargets" :key="target" :data-drop-zone="target">{{ dropLabels[target] }}</div>
+        </div>
+      </div>
+      <div v-if="ordinaryWindow || compactDecision || quickChoice" class="decision-rail">
+        <span>{{ pending ? '处理中…' : ordinaryWindow ? '轮到你行动' : compactDecision ? '等待牌局推进' : '当前决定' }}</span>
+        <button v-if="ordinaryWindow" :aria-expanded="!compactDecision" aria-controls="decision-panel" @click="showDecisions = !showDecisions">{{ compactDecision ? '查看操作' : '收起操作' }}</button>
+        <button v-if="quickChoice" :disabled="pending" @click="choose(quickChoice.index)">{{ quickChoice.title }}</button>
+      </div>
+      <aside v-if="!compactDecision" id="decision-panel" class="decision" aria-label="当前决定">
         <section v-if="test.id" class="skill-banner" aria-label="技能检定">
           <div class="decision-head"><h2>{{ list(test.skills).map((skill) => skills[tag(skill)]).filter(Boolean).join(' / ') || '技能' }}检定</h2><button class="quiet" @click="show('chaos')">混乱袋</button></div>
           <div class="test-values"><div><span>你的技能值</span><strong>{{ testValue ?? '—' }}</strong></div><b>:</b><div><span>难度</span><strong>{{ testDifficulty ?? '—' }}</strong></div><span v-if="margin !== null" class="pill" :class="{ negative: margin < 0 }">差值 {{ margin >= 0 ? '+' : '' }}{{ margin }}</span></div>
@@ -344,11 +416,24 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
         </form>
         <button v-else-if="q.kind === 'ContinueCampaign' && continuation" class="primary" :disabled="pending" @click="request({ tag: 'CampaignStepAnswer', contents: continuation })">继续战役</button>
         <button v-else-if="q.kind === 'PickScenarioSettings' && cardCode(str(scenario.id)) === '01104'" class="primary" :disabled="pending" @click="request({ tag: 'StandaloneSettingsAnswer', contents: [] })">以默认设置开始场景</button>
+        <template v-else-if="q.kind === 'PickSupplies' && choices.length">
+          <p>剩余补给点：<strong>{{ q.q.pointsRemaining }}</strong></p>
+          <div v-if="supplyCounts.length" class="row" aria-label="已选补给">
+            <span v-for="[name, count] in supplyCounts" :key="name" class="pill">{{ supplyName(name) }} × {{ count }}</span>
+          </div>
+          <div class="option-list">
+            <button v-for="choice in supplyOptions" :key="choice.index" class="supply-choice" :disabled="pending || choice.kind === 'InvalidLabel' || choice.kind === 'Info'" @click="choose(choice.index)">
+              {{ choice.title }}<small v-if="choice.tooltip">{{ translate(translate(choice.tooltip)) }}</small>
+            </button>
+          </div>
+          <button class="primary" :disabled="pending" @click="choose(0)">完成补给选择</button>
+        </template>
         <div v-else-if="choices.length" class="option-list">
-          <div v-for="choice in choices.filter((item) => !skillChoices.includes(item))" :key="choice.index" class="choice-row">
+          <div v-for="choice in filteredChoices" :key="choice.index" class="choice-row">
             <button v-if="choice.card" class="choice-card" :aria-label="`查看${titleFor(choice.card, catalog)}`" @click="inspect(choice.card)"><CardArt :card="choice.card" :name="titleFor(choice.card, catalog)" /></button>
             <button class="choice-button" :class="{ primary: choices.length === 1 }" :disabled="pending || choice.kind === 'InvalidLabel' || choice.kind === 'Info'" @click="choose(choice.index)">{{ choice.title }}</button>
           </div>
+          <button v-if="ordinaryWindow && handChoiceCount" class="quiet" :aria-expanded="showCardChoices" @click="showCardChoices = !showCardChoices">{{ showCardChoices ? '隐藏手牌操作' : `查看全部可选操作（含 ${handChoiceCount} 项手牌操作）` }}</button>
         </div>
         <p v-else-if="!q.kind" class="muted">{{ tag(game.gameState) === 'IsPending' ? '等待其他玩家加入。可从菜单复制牌局链接。' : '等待牌局推进或同伴行动。' }}</p>
         <div v-else class="fallback"><p>此决定暂不支持触屏操作（{{ q.kind }}）。</p><a :href="legacyUrl" target="_blank" rel="noopener">在原版网页中打开此局 ↗</a></div>
@@ -362,7 +447,6 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
           <span class="pill">资源 {{ activeTokens.Resource ?? 0 }}</span><span class="pill">行动 {{ active.remainingActions }}</span><span class="pill">线索 {{ activeTokens.Clue ?? 0 }}</span>
         </div>
         <div class="quick-tools">
-          <button v-if="quickChoice" :disabled="pending" @click="choose(quickChoice.index)">{{ quickChoice.title }}</button>
           <button @click="show('chaos')">混乱袋 <span v-if="chaos.length">{{ chaos.length }}</span></button><button @click="show('log')">日志</button><button @click="show('ai')">AI 队友</button>
         </div>
       </div>
@@ -371,18 +455,22 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
       </div>
       <div v-if="active" class="tray-head">
         <nav class="tabs" aria-label="卡牌区域"><button :aria-pressed="zone === 'hand'" @click="zone = 'hand'">手牌 {{ list(active.hand).length }}</button><button :aria-pressed="zone === 'assets'" @click="zone = 'assets'">支援</button><button :aria-pressed="zone === 'threat'" @click="zone = 'threat'">威胁区</button></nav>
+        <span v-if="zone === 'hand' && tray.some((card) => dropOptions(card).length)" class="gesture-hint">向上拖牌 · 长按看操作</span>
         <button class="quiet" :aria-expanded="expanded" @click="expanded = !expanded">{{ expanded ? '收起卡牌' : '展开卡牌' }}</button>
       </div>
       <div v-if="active" class="tray">
-        <button v-for="card in tray" :key="card.id" class="tray-card" :class="{ actionable: actionable.has(card.id) || actionable.has(card.code) }" @click="inspect(card)">
-          <CardArt :card="card" :name="titleFor(card, catalog)" eager /><span>{{ titleFor(card, catalog) }}</span>
-        </button>
+        <TrayCard v-for="card in tray" :key="card.id" :card="card" :title="titleFor(card, catalog)"
+          :actionable="actionable.has(card.id) || actionable.has(card.code)" :can-drag="zone === 'hand' && dropOptions(card).length > 0"
+          :enabled="!pending" :question="questionKey" @inspect="inspect(card)" @actions="showCardActions(card)"
+          @drag="dragCard(card, $event)" @drop="dropCard" @cancel="cancelDrag" />
         <p v-if="!tray.length" class="muted">{{ zone === 'hand' ? '暂无手牌' : '此区域没有卡牌' }}</p>
       </div>
     </footer>
-    <dialog ref="dialog" class="sheet" :class="`sheet-${panel}`" :aria-label="panel === 'card' ? inspectorTitle : panel === 'read' ? storyTitle : '调查桌工具'" @click.self="dialog?.close()">
+    <Teleport to="body"><div v-if="drag" class="drag-card" :style="{ left: `${drag.x}px`, top: `${drag.y}px` }" aria-hidden="true"><CardArt :card="drag.card" :name="titleFor(drag.card, catalog)" eager /></div></Teleport>
+    <dialog ref="dialog" class="sheet" :class="`sheet-${panel}`" :aria-label="panel === 'card' || panel === 'card-actions' ? inspectorTitle : panel === 'read' ? storyTitle : '调查桌工具'"
+      @pointerdown="backdropPressed = $event.target === dialog" @click.self="backdropPressed && dialog?.close()">
       <div class="sheet-inner">
-        <header class="sheet-head"><h2>{{ panel === 'card' ? inspectorTitle : panel === 'read' ? storyTitle : panel === 'chaos' ? '混乱袋' : panel === 'log' ? '游戏日志' : panel === 'ai' ? 'AI 队友' : '牌局菜单' }}</h2><button aria-label="关闭面板" @click="dialog?.close()">关闭</button></header>
+        <header class="sheet-head"><h2>{{ panel === 'card' || panel === 'card-actions' ? inspectorTitle : panel === 'read' ? storyTitle : panel === 'chaos' ? '混乱袋' : panel === 'log' ? '游戏日志' : panel === 'ai' ? 'AI 队友' : '牌局菜单' }}</h2><button aria-label="关闭面板" @click="dialog?.close()">关闭</button></header>
         <div v-if="panel === 'card' && inspectorCard" class="inspector">
           <div class="inspect-art"><CardArt :card="inspectorCard" :name="inspectorTitle" eager /><button v-if="!inspectorCard.facedown && (definition?.double_sided || inspectorCard.flippable)" @click="flipped = !flipped">{{ flipped ? '查看正面' : '查看背面' }}</button></div>
           <div class="inspect-copy">
@@ -392,8 +480,15 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
             <p v-if="!inspectorCard.facedown && (flipped ? definition?.back_text : definition?.text)" class="rules"><template v-for="(part, index) in cardText(flipped ? definition?.back_text : definition?.text)" :key="index"><span v-if="part.label" class="rule-icon" :aria-label="part.label" :title="part.label">{{ part.text }}<small>{{ part.label }}</small></span><template v-else>{{ part.text }}</template></template></p>
             <p v-else class="muted">{{ inspectorCard.facedown ? '此卡尚未公开。' : '这一面没有可用的中文规则文本，请查看卡图。' }}</p>
             <p v-if="!inspectorCard.facedown && (flipped ? definition?.back_flavor : definition?.flavor)" class="flavor">{{ flipped ? definition?.back_flavor : definition?.flavor }}</p>
-            <div v-if="inspectorChoices.length" class="inspector-actions"><h3>可执行操作</h3><button v-for="choice in inspectorChoices" :key="choice.index" class="primary" :disabled="pending" @click="choose(choice.index)">{{ choice.title }}</button></div>
+            <div v-if="inspectorChoices.length" class="inspector-actions"><h3>可执行操作</h3><button v-for="choice in inspectorChoices" :key="choice.index" class="primary" :disabled="pending || choice.kind === 'InvalidLabel' || choice.kind === 'Info'" @click="choose(choice.index)">{{ choice.title }}</button></div>
           </div>
+        </div>
+        <div v-else-if="panel === 'card-actions' && inspectorCard" class="panel-content">
+          <h3>{{ actionZone ? dropLabels[actionZone] : '卡牌操作' }}</h3>
+          <button v-for="choice in zoneChoices" :key="choice.index" class="primary" :disabled="pending || choice.kind === 'InvalidLabel' || choice.kind === 'Info'" @click="choose(choice.index)">{{ choice.title }}</button>
+          <p v-if="!zoneChoices.length" class="muted">这张牌当前没有可执行操作。</p>
+          <button @click="inspect(inspectorCard)">查看大图和规则</button>
+          <button v-if="!inspectorCard.facedown && (definition?.double_sided || inspectorCard.flippable)" @click="inspect({ ...inspectorCard, back: !flipped })">{{ flipped ? '查看正面' : '查看背面' }}</button>
         </div>
         <div v-else-if="panel === 'read'" class="reader">
           <p v-if="localeError" class="error" role="alert">{{ localeError }}</p>
