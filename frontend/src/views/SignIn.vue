@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { useUserStore } from '@/stores/user'
+import { useSiteSettingsStore } from '@/stores/site_settings'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { computed, ref, reactive, onUnmounted } from 'vue'
 import { Credentials } from '../types'
@@ -8,6 +9,7 @@ import { isAxiosError } from 'axios'
 
 const { t } = useI18n()
 const store = useUserStore()
+const site = useSiteSettingsStore()
 const route = useRoute()
 const router = useRouter()
 const credentials = reactive<Credentials>({
@@ -67,7 +69,12 @@ onBeforeRouteLeave(() => {
 </script>
 
 <template>
-  <form v-if="health" @submit.prevent="authenticate">
+  <div v-if="health && site.googlePrivateTrial" class="google-sign-in">
+    <header><i class="secret"></i></header>
+    <div v-if="route.query.google === 'denied'" role="alert" class="error">{{ $t('googleTrial.denied') }}</div>
+    <a class="google-link" href="/api/auth/google/start">{{ $t('googleTrial.signIn') }}</a>
+  </div>
+  <form v-else-if="health && site.googlePrivateTrial === false" @submit.prevent="authenticate">
     <header><i class="secret"></i></header>
     <div class="notice" v-if="expired && !signInError">{{$t('sessionExpired')}}</div>
     <div class="error" v-if="dormant && !signInError">{{$t('accountDormant')}}</div>
@@ -104,11 +111,24 @@ onBeforeRouteLeave(() => {
 </template>
 
 <style scoped>
-form {
+form, .google-sign-in {
   margin: 0 auto;
   margin-top: 10vh;
   width: 50vw;
   max-width: 400px;
+}
+
+.google-sign-in {
+  width: min(90vw, 400px);
+}
+
+.google-link {
+  display: block;
+  padding: 15px;
+  background: var(--button-1);
+  color: white;
+  text-align: center;
+  border-radius: 3px;
 }
 
 section {

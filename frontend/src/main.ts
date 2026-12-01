@@ -7,6 +7,7 @@ import App from './App.vue'
 import router from './router'
 import api from '@/api'
 import { useUserStore } from '@/stores/user'
+import { useSiteSettingsStore } from '@/stores/site_settings'
 import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome";
 import { library } from "@fortawesome/fontawesome-svg-core";
 import { faDiscord, faExpeditedssl } from "@fortawesome/free-brands-svg-icons";
@@ -60,6 +61,9 @@ async function bootstrap() {
   const pinia = createPinia()
   const vfm = createVfm()
   const emitter = mitt()
+  await useSiteSettingsStore(pinia).init().catch((error) => {
+    console.error('Could not load site settings', error)
+  })
 
   const app = createApp(App).
     use(router).
@@ -105,7 +109,8 @@ async function bootstrap() {
     const dormant = status === 403 && (error.config?.url ?? '').endsWith('whoami')
     if ((status === 401 || dormant) && !onAuthPage) {
       const store = useUserStore()
-      store.logout()
+      if (useSiteSettingsStore().googlePrivateTrial && !store.currentUser) return Promise.reject(error)
+      store.dropLocalSession()
       if (dormant) store.accountDormant = true
       else store.sessionExpired = true
       void router.push({ path: '/sign-in', query: { nextUrl: path } })

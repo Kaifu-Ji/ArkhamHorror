@@ -813,7 +813,8 @@ CREATE TABLE public.users (
     allow_spectators_by_default boolean DEFAULT false NOT NULL,
     admin boolean DEFAULT false,
     last_login_at timestamp with time zone DEFAULT now() NOT NULL,
-    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    google_subject text
 );
 
 --
@@ -1259,6 +1260,13 @@ ALTER TABLE ONLY public.arkham_custom_card_sets
 
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_email_key UNIQUE (email);
+
+--
+-- Name: users users_google_subject_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_google_subject_key UNIQUE (google_subject);
 
 --
 -- Name: users users_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -1935,3 +1943,4 @@ INSERT INTO public.arkham_schema_migrations (name) VALUES ('add_subscriptions_to
 INSERT INTO public.arkham_schema_migrations (name) VALUES ('add_awaiting_response_to_reports') ON CONFLICT DO NOTHING;
 INSERT INTO public.arkham_schema_migrations (name) VALUES ('add_product_to_reports') ON CONFLICT DO NOTHING;
 INSERT INTO public.arkham_schema_migrations (name) VALUES ('arkham_game_redos') ON CONFLICT DO NOTHING;
+INSERT INTO public.arkham_schema_migrations (name) VALUES ('add_google_subject_to_users') ON CONFLICT DO NOTHING;

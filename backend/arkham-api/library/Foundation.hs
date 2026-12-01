@@ -38,11 +38,14 @@ import Arkham.Card.CardCode
 import Arkham.Log.Entry (LogRow)
 import Auth.ApiKey qualified as ApiKey
 import Auth.Feature qualified as Feature
+import Auth.Google qualified as Google
 import Auth.JWT qualified as JWT
 import Control.Monad.Logger (LogSource)
-import Data.Aeson (Result (Success), fromJSON)
+import Data.Aeson (Result (Success), fromJSON, withObject, (.:))
+import Data.Aeson.Types (parseMaybe)
 import Data.Bugsnag.Settings qualified as Bugsnag
 import Data.ByteString.Lazy qualified as BSL
+import Data.Set qualified as Set
 import Data.Time.Calendar (addGregorianMonthsClip)
 import Data.Time.Clock (UTCTime (..), diffUTCTime, getCurrentTime)
 import Data.Traversable (for)
@@ -491,7 +494,52 @@ instance Yesod App where
   -- Routes not requiring authentication.
   isAuthorized HealthR _ = pure Authorized
   isAuthorized ErrorR _ = pure Authorized
-  isAuthorized (ApiP api) _ = case api of
+  isAuthorized route@(ApiP api) isWrite = do
+    googleTrial <- getsApp (appGoogleTrial . appSettings)
+    case googleTrial of
+      Nothing -> authorizeApi route
+      Just trial -> do
+        isSocket <- isJust <$> lookupHeader "Upgrade"
+        when (isWrite || isSocket) $ requireTrialOrigin trial
+        case api of
+          ApiAuthGoogleStartR -> pure Authorized
+          ApiAuthGoogleCallbackR -> pure Authorized
+          ApiV1P ApiV1GoogleLogoutR -> pure Authorized
+          ApiV1P ApiV1SiteSettingsR -> pure Authorized
+          ApiV1P ApiV1AuthenticationR -> notFound
+          ApiV1P ApiV1RegistrationR -> notFound
+          ApiV1P (ApiV1PasswordResetP _) -> notFound
+          ApiV1P (ApiV1ApiKeysP _) -> notFound
+          ApiV1P (ApiV1ThirdEditionP _) -> notFound
+          _ -> do
+            _ <- getRequestUserId
+            authorizeApi route
+
+  shouldLogIO :: App -> LogSource -> LogLevel -> IO Bool
+  shouldLogIO app _source level =
+    pure
+      $ appShouldLogAll (appSettings app)
+      || level
+      == LevelWarn
+      || level
+      == LevelError
+
+  makeLogger :: App -> IO Logger
+  makeLogger = pure . appLogger
+
+  maximumContentLength :: App -> Maybe (Route App) -> Maybe Word64
+  maximumContentLength app _
+    | appReloadTemplates (appSettings app) = Nothing
+    | otherwise = Just $ 200 * 1024 * 1024
+
+requireTrialOrigin :: GoogleTrial -> Handler ()
+requireTrialOrigin trial = do
+  origin <- lookupHeader "Origin"
+  unless (origin == Just (encodeUtf8 $ googleOrigin trial)) $
+    permissionDenied "Private trial requests must come from the trial site"
+
+authorizeApi :: Route App -> Handler AuthResult
+authorizeApi (ApiP api) = case api of
     -- The OAuth callback arrives as a browser redirect with no credentials of
     -- its own; what it may do comes from the state it carries.
     ApiAuthArkhamBuildCallbackR -> pure Authorized
@@ -539,25 +587,7 @@ instance Yesod App where
           _ -> pure Authorized
         _ -> pure Authorized
       _ -> pure Authorized
-
-  -- What messages should be logged. The following includes all messages when
-  -- in development, and warnings and errors in production.
-  shouldLogIO :: App -> LogSource -> LogLevel -> IO Bool
-  shouldLogIO app _source level =
-    pure
-      $ appShouldLogAll (appSettings app)
-      || level
-      == LevelWarn
-      || level
-      == LevelError
-
-  makeLogger :: App -> IO Logger
-  makeLogger = pure . appLogger
-
-  maximumContentLength :: App -> Maybe (Route App) -> Maybe Word64
-  maximumContentLength app _
-    | appReloadTemplates (appSettings app) = Nothing
-    | otherwise = Just $ 200 * 1024 * 1024
+authorizeApi _ = pure Authorized
 
 class Monad m => CanRunDB m where
   runDB :: SqlPersistT m a -> m a
@@ -681,9 +711,7 @@ remembering to check -- fails open, and the failure is that a key granted for
 writing cards can delete the account.
 -}
 getRequestUserId :: Handler UserId
-getRequestUserId = do
-  mToken <- JWT.lookupToken
-  maybe notAuthenticated pure . join =<< for mToken tokenToUserId
+getRequestUserId = lookupRequestUserId >>= maybe notAuthenticated pure
 
 {- | Who is calling, when the route does not require anyone to be.
 
@@ -693,7 +721,16 @@ investigators on top. Deliberately not a key caller -- a route that widens its
 answer for whoever is asking should widen it for the owner only.
 -}
 lookupRequestUserId :: Handler (Maybe UserId)
-lookupRequestUserId = fmap join . traverse tokenToUserId =<< JWT.lookupToken
+lookupRequestUserId = getsApp (appGoogleTrial . appSettings) >>= \case
+  Nothing -> fmap join . traverse tokenToUserId =<< JWT.lookupToken
+  Just trial -> do
+    cookie <- lookupCookie $ Google.sessionCookieName trial
+    value <- liftIO $ fmap join $ traverse (JWT.tokenToJson $ googleSessionSecret trial) cookie
+    pure $ value >>= parseMaybe (withObject "private trial session" $ \o -> do
+      userId <- o .: "trialUser"
+      email <- o .: "trialEmail"
+      guard $ Set.member email (googleAllowedEmails trial)
+      pure userId)
 
 {- | Who is calling, and what they are allowed to do.
 
@@ -711,7 +748,8 @@ data Caller = Caller
 
 getScopedCaller :: [ApiKey.Scope] -> Handler Caller
 getScopedCaller required = do
-  mKey <- ApiKey.lookupApiKeyHeader
+  privateTrial <- isJust <$> getsApp (appGoogleTrial . appSettings)
+  mKey <- if privateTrial then pure Nothing else ApiKey.lookupApiKeyHeader
   case mKey of
     Just presented -> callerFromKey required presented
     Nothing -> do

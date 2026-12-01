@@ -1,9 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 
-module Auth.JWT (lookupToken, jsonToToken, tokenToJson) where
+module Auth.JWT (lookupToken, jsonToToken, jsonToExpiringToken, tokenToJson) where
 
-import Control.Lens ((?~))
+import Control.Lens ((.~), (?~))
 import Control.Monad.Time
 import Crypto.JWT hiding (jwk)
 import Data.Aeson
@@ -13,6 +13,7 @@ import Data.Char (isSpace)
 import Data.Text qualified as T
 import Data.Text.Lazy qualified as TL
 import Data.Text.Lazy.Encoding qualified as TL
+import Data.Time.Clock (NominalDiffTime, addUTCTime)
 import Relude
 import Yesod.Core
 
@@ -41,7 +42,13 @@ lookupToken =
 
 -- | sign
 jsonToToken :: (MonadTime m, MonadRandom m) => Text -> Value -> m Text
-jsonToToken jwtSecret userId = do
+jsonToToken jwtSecret = signToken jwtSecret Nothing
+
+jsonToExpiringToken :: (MonadTime m, MonadRandom m) => Text -> NominalDiffTime -> Value -> m Text
+jsonToExpiringToken jwtSecret lifetime = signToken jwtSecret (Just lifetime)
+
+signToken :: (MonadTime m, MonadRandom m) => Text -> Maybe NominalDiffTime -> Value -> m Text
+signToken jwtSecret lifetime userId = do
   now <- currentTime
   let jwk = fromOctets (encodeUtf8 @Text @BSL.ByteString jwtSecret)
   let
@@ -51,6 +58,7 @@ jsonToToken jwtSecret userId = do
             emptyClaimsSet
               & (claimIss ?~ "arkham")
               & (claimIat ?~ NumericDate now)
+              & (claimExp .~ fmap (NumericDate . flip addUTCTime now) lifetime)
         , jwt = userId
         }
 

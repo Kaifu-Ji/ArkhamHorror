@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory, RouteRecordRaw } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { getToken } from '@/authToken'
+import { useSiteSettingsStore } from '@/stores/site_settings'
 import { reloadIfStaleChunk } from '@/chunkRecovery'
 import baseRoutes from '@/routes';
 import arkhamRoutes from '@/arkham/routes';
@@ -24,19 +25,24 @@ const router = createRouter({
 router.beforeEach(async (to) => {
   const store = useUserStore()
   await store.loadUserFromStorage()
+  const privateTrial = useSiteSettingsStore().googlePrivateTrial === true
+  const signedIn = privateTrial ? Boolean(store.currentUser) : getToken() !== null
 
   const flagged = (flag: 'requiresAuth' | 'requiresAdmin' | 'guest') =>
     to.matched.some((record) => record.meta && record.meta[flag])
 
+  if (privateTrial && !signedIn && to.name !== 'SignIn') return { path: '/sign-in' }
+  if (privateTrial && signedIn && flagged('guest')) return { path: '/' }
+
   if (flagged('requiresAuth')) {
-    if (getToken() === null) return { path: '/sign-in', query: { nextUrl: to.fullPath } }
+    if (!signedIn) return { path: '/sign-in', query: { nextUrl: to.fullPath } }
     if (flagged('requiresAdmin') && !store.isAdmin) return { path: '/' }
     document.title = localizeTitle(`${to.meta.title}`)
     return
   }
 
   if (flagged('guest')) {
-    if (getToken() !== null) return { path: '/' }
+    if (signedIn) return { path: '/' }
     document.title = localizeTitle(`${to.meta.title}`)
   }
 });

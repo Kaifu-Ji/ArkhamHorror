@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { isAxiosError } from 'axios'
 import api from '@/api';
+import { useSiteSettingsStore } from '@/stores/site_settings'
 import { getToken, setToken, clearToken } from '@/authToken';
 import {
   Credentials,
@@ -26,6 +28,7 @@ export const useUserStore = defineStore("user", () => {
    * months, and signing in again will not help, so the sign-in form has to say
    * so instead of leaving them to guess at their password. */
   const accountDormant = ref(false)
+  let trialSessionChecked = false
 
   async function authenticate(credentials: Credentials) {
     const authentication = await api.post<Authentication>('authenticate', credentials)
@@ -39,7 +42,12 @@ export const useUserStore = defineStore("user", () => {
     setCurrentUser()
   }
 
-  function logout() {
+  async function logout() {
+    if (useSiteSettingsStore().googlePrivateTrial) await api.post('google/logout')
+    dropLocalSession()
+  }
+
+  function dropLocalSession() {
     clearToken()
     delete api.defaults.headers.common.Authorization
     signOut()
@@ -54,18 +62,33 @@ export const useUserStore = defineStore("user", () => {
         currentUser.value = whoami.data
         isAdmin.value = whoami.data.admin
       } catch (_err) {
-        logout()
+        dropLocalSession()
       }
     }
   }
 
   async function deleteAccount() {
     await api.delete('account')
-    logout()
+    await logout()
   }
 
   async function loadUserFromStorage() {
     if (currentUser.value) return
+    if (useSiteSettingsStore().googlePrivateTrial) {
+      if (trialSessionChecked) return
+      trialSessionChecked = true
+      try {
+        const { data } = await api.get<User>('whoami')
+        currentUser.value = data
+        isAdmin.value = data.admin
+      } catch (error) {
+        if (!isAxiosError(error) || ![401, 403].includes(error.response?.status ?? 0)) {
+          trialSessionChecked = false
+          console.error('Could not check the Google trial session', error)
+        }
+      }
+      return
+    }
     const tokenFromStorage = getToken();
     if (tokenFromStorage !== null) {
       token.value = tokenFromStorage
@@ -76,7 +99,8 @@ export const useUserStore = defineStore("user", () => {
   function signOut() {
     currentUser.value = null
     token.value = null
+    isAdmin.value = false
   }
 
-  return { token, currentUser, isAdmin, sessionExpired, accountDormant, loadUserFromStorage, authenticate, register, logout, deleteAccount, setCurrentUser }
+  return { token, currentUser, isAdmin, sessionExpired, accountDormant, loadUserFromStorage, authenticate, register, logout, dropLocalSession, deleteAccount, setCurrentUser }
 })

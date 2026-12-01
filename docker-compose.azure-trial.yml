@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:16-alpine
+    ports: !reset []
+  migrate:
+    image: postgres:16-alpine
+  web:
+    image: ${ARKHAM_TRIAL_IMAGE:?Use a prebuilt trial image}
+    build: !reset null
+    ports: !reset []
+    env_file:
+      - ${ARKHAM_TRIAL_ENV_FILE:?Set the path to the host-only OAuth env file}
+    environment:
+      GOOGLE_PRIVATE_TRIAL: "true"
+      GOOGLE_OAUTH_ORIGIN: "https://${ARKHAM_TRIAL_HOST:?Set the exact trial hostname}"
+      INVITE_ONLY: "false"
+      ASSET_HOST: "https://assets.arkhamhorror.app"
+      DB_POOL: "5"
+    volumes: !override
+      - trial-art:/opt/arkham/src/frontend/dist/img/custom
+      - trial-reports:/opt/arkham/src/frontend/dist/img/reports
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/v1/site-settings | grep -q '\"googlePrivateTrial\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  proxy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      ARKHAM_TRIAL_HOST: ${ARKHAM_TRIAL_HOST:?Set the exact trial hostname}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/azure-trial/Caddyfile:/etc/caddy/Caddyfile:ro
+      - trial-tls:/data
+volumes:
+  trial-art:
+  trial-reports:
+  trial-tls:
+secrets:
+  postgres_password:
+    file: ${ARKHAM_TRIAL_DB_PASSWORD_FILE:?Set the path to the separate trial database password}

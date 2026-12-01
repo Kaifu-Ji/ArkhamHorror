@@ -1,8 +1,12 @@
 /health HealthR GET
 /error ErrorR GET
 /api ApiP:
+  /auth/google/start ApiAuthGoogleStartR GET
+  /auth/google/callback ApiAuthGoogleCallbackR GET
   /auth/arkham-build/callback ApiAuthArkhamBuildCallbackR GET
   /v1 ApiV1P:
+    /google/session ApiV1GoogleSessionR GET
+    /google/logout ApiV1GoogleLogoutR POST
     /authenticate ApiV1AuthenticationR POST
     /register ApiV1RegistrationR POST
     /password-reset ApiV1PasswordResetP:
