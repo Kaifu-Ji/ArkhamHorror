@@ -1,5 +1,6 @@
-import { refFor, translatedCard, type CardCatalog, type CardRef } from './cards'
-import { chaosName, costLabel, items, list, num, obj, skills, str, tag, text, type Wire } from './wire'
+import { cardCode, refFor, translatedCard, type CardCatalog, type CardRef } from './cards.ts'
+import { choiceMessageTags } from './cardGesture.ts'
+import { chaosName, costLabel, items, list, num, obj, skills, str, tag, text, type Wire } from './wire.ts'
 
 export function titleFor(card: CardRef, catalog: CardCatalog) {
   if (card.facedown) return '未公开的卡牌'
@@ -75,12 +76,27 @@ const literalLabels: Record<string, string> = {
   Continue: '继续', Next: '继续', Done: '完成', Setup: '设置', 'Skip triggers': '跳过触发',
   'End turn': '结束回合', 'Draw a card': '抽一张牌', 'Gain a resource': '获得 1 资源',
   Mulligan: '更换起始手牌', 'No Mulligan': '保留起始手牌', 'Keep Hand': '保留手牌',
+  doneWithMulligan: '完成更换手牌',
+}
+
+export function abilityActions(choice: Wire) {
+  const type = obj(obj(choice.ability).type)
+  const raw = obj(type.actions)
+  return [...list(type.actions), ...list(raw.contents), raw.contents, type.action].map(tag).filter(Boolean)
+}
+
+export function mapActionLabel(choice: Wire) {
+  const kind = tag(choice)
+  const actions = abilityActions(choice)
+  const move = kind === 'ConnectionLabel' || choiceMessageTags(choice).some((message) => ['Move', 'MoveAction', 'MoveTo'].includes(message))
+  const labels: Record<string, string> = { Move: '移动', Investigate: '调查', Fight: '攻击', Evade: '躲避', Engage: '交战', Resign: '撤退', Parley: '谈判' }
+  const direct = /^(Fight|Evade|Engage)Label/.exec(kind)?.[1]
+  return labels[direct ?? (move ? 'Move' : actions.find((action) => labels[action]) ?? '')] ?? '操作'
 }
 
 function abilityInfo(message: Wire) {
   const ability = obj(message.ability), type = obj(ability.type)
-  const actions = (Array.isArray(type.actions) ? list(type.actions) : [obj(type.actions).contents, type.action])
-    .map(actionName).filter(Boolean)
+  const actions = [...new Set(abilityActions(message))].map(actionName).filter(Boolean)
   const action = actions.join(' / ')
   const cost = costLabel(type.cost || type.contents)
   return { ability, action, cost }
@@ -93,25 +109,48 @@ export function findRef(game: Wire, id: string): CardRef | null {
     const entity = obj(byId[id] ?? items(byId).find((entry) => entry.cardId === id))
     if (Object.keys(entity).length) return boardCard(entity, field === 'acts' ? 'act' : field === 'agendas' ? 'agenda' : field === 'locations' ? 'location' : '')
   }
-  return refFor(obj(game.cards)[id]) ?? items(game.investigators).flatMap((investigator) => list(investigator.hand))
+  return refFor(obj(game.cards)[id]) ?? [
+    ...items(game.investigators).flatMap((investigator) => list(investigator.hand)),
+    ...Object.values(obj(obj(game.skillTest).committedCards)).flatMap(list),
+    ...list(game.focusedCards), ...Object.values(obj(game.foundCards)).flatMap(list), game.activeCard,
+  ]
     .map((card) => refFor(card)).find((card) => card?.id === id) ?? null
 }
 
-function targetId(value: unknown): string {
+function targetIds(value: unknown): string[] {
   const ref = obj(value)
-  return str(value) || str(ref.contents) || str(ref.investigatorId) || str(ref.assetId)
-    || (['AbilitySource', 'ProxySource', 'IndexedSource'].includes(str(ref.tag)) ? targetId(list(ref.contents)[0]) : '')
+  const contents = list(ref.contents)
+  switch (tag(ref)) {
+    case 'ProxySource': return [ref.source ?? contents[0], ref.originalSource ?? contents[1]].flatMap(targetIds)
+    case 'BothSource': return contents.flatMap(targetIds)
+    case 'IndexedSource':
+    case 'UseAbilitySource': return targetIds(contents[1])
+    case 'AbilitySource': return targetIds(contents[0])
+    default: return [value, ref.contents, ref.cardId, ref.locationId, ref.investigatorId, ref.assetId].map(str).filter(Boolean)
+  }
 }
 
 export function choiceCard(choice: Wire, game: Wire): CardRef | null {
-  if (str(choice.cardCode)) return { code: str(choice.cardCode), id: str(choice.cardCode), flippable: choice.flippable === true }
   const ability = obj(choice.ability)
-  for (const target of [choice.target, choice.component, ability.source, choice.enemy]) {
-    const ref = findRef(game, targetId(target))
+  const codeTarget = [choice.target, ability.source].find((target) => ['CardCodeTarget', 'CardCodeSource'].includes(tag(target)))
+  const code = cardCode(str(choice.cardCode) || str(obj(codeTarget).contents))
+  if (code) return { code, id: code, flippable: choice.flippable === true }
+  for (const id of [choice.target, choice.component, choice.enemyId, choice.enemy, ability.source].flatMap(targetIds)) {
+    const ref = findRef(game, id)
     if (ref) return ref
+  }
+  if (tag(choice) === 'GridLabel' || tag(choice) === 'ConnectionLabel') {
+    const location = items(game.locations).find((entry) => tag(choice) === 'GridLabel'
+      ? entry.label === choice.gridLabel : tag(entry.symbol) === tag(choice.connection) && tag(choice.connection))
+    if (location) return boardCard(location, 'location')
   }
   if (!Object.keys(ability).length) return findRef(game, str(choice.investigatorId))
   return null
+}
+
+export function sameChoiceCard(target: CardRef | null, card: CardRef) {
+  return target !== null && (target.id === card.id || target.id === card.entity?.id
+    || (target.id === target.code && target.code === card.code))
 }
 
 export function choiceLabel(choice: Wire, game: Wire, catalog: CardCatalog, tr: (key: string) => string) {
@@ -119,7 +158,9 @@ export function choiceLabel(choice: Wire, game: Wire, catalog: CardCatalog, tr: 
   const target = choiceCard(choice, game)
   const title = target ? titleFor(target, catalog) : ''
   const messages = list(choice.messages).map(obj)
-  const msgTags = messages.map((message) => str(message.tag))
+  const msgTags = choiceMessageTags(choice)
+  if (title && msgTags.some((name) => name.includes('Mulligan'))) return `更换起手牌 · ${title}`
+  if (title && msgTags.some((name) => /DiscardCard|DiscardFromHand/.test(name))) return `弃置 · ${title}`
   if (msgTags.some((name) => /UncommitCard|UncommitSkill/.test(name))) return `撤回投入 · ${title}`
   if (msgTags.some((name) => /CommitCard|CommitSkill/.test(name))) return `投入检定 · ${title}`
   if (msgTags.some((name) => /PlayCard/.test(name))) {
