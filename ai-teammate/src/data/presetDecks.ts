@@ -1,4 +1,5 @@
 import type { ArkhamDBDecklist } from '../types/arkham.js';
+import type { CardDb } from './cardDb.js';
 
 export interface PresetDeck {
   id: string;
@@ -178,11 +179,63 @@ export function getPresetDeck(idOrCode?: string | null): PresetDeck {
   return found ?? PRESET_DECKS[0];
 }
 
-export function recommendPartnerDeck(existingInvestigatorCodes: string[]): PresetDeck {
+export interface PartnerInvestigatorHint {
+  cardCode: string;
+  classSymbol?: string | null;
+  combat?: number | null;
+  intellect?: number | null;
+}
+
+export function recommendPartnerDeck(
+  existingInvestigatorCodes: string[],
+  options?: {
+    partners?: PartnerInvestigatorHint[];
+    cardDb?: CardDb;
+  },
+): PresetDeck {
   const taken = new Set(existingInvestigatorCodes.map((c) => c.replace(/^c/, '')));
-  // If host is Roland (fighter), pair with Daisy (cluever). If host is Daisy (cluever), pair with Roland.
-  if (taken.has('01001') && !taken.has('01002')) return getPresetDeck('daisy-seeker');
-  if (taken.has('01002') && !taken.has('01001')) return getPresetDeck('roland-guardian');
+  const partners: PartnerInvestigatorHint[] =
+    options?.partners && options.partners.length > 0
+      ? options.partners
+      : existingInvestigatorCodes.map((cardCode) => ({ cardCode }));
+
+  const cardDb = options?.cardDb;
+  let hasFighter = false;
+  let hasCluever = false;
+
+  for (const p of partners) {
+    const code = p.cardCode.replace(/^c/, '');
+    const card = cardDb?.getCardEn(code);
+    const faction = (p.classSymbol || card?.faction_code || '').toLowerCase();
+    const combat = p.combat ?? card?.skill_combat ?? null;
+    const intellect = p.intellect ?? card?.skill_intellect ?? null;
+
+    if (faction === 'guardian') {
+      hasFighter = true;
+    } else if (faction === 'seeker') {
+      hasCluever = true;
+    } else if (combat !== null && intellect !== null) {
+      if (combat >= 4 || combat > intellect) {
+        hasFighter = true;
+      } else if (intellect >= 4 || intellect > combat) {
+        hasCluever = true;
+      }
+    } else if (code === '01001') {
+      hasFighter = true;
+    } else if (code === '01002') {
+      hasCluever = true;
+    }
+  }
+
+  // Guardian / combat-leaning partner -> pair with Seeker cluever (Daisy Walker)
+  if (hasFighter && !hasCluever && !taken.has('01002')) {
+    return getPresetDeck('daisy-seeker');
+  }
+  // Seeker / clue-leaning partner -> pair with Guardian fighter (Roland Banks)
+  if (hasCluever && !hasFighter && !taken.has('01001')) {
+    return getPresetDeck('roland-guardian');
+  }
+
   const firstAvailable = PRESET_DECKS.find((d) => !taken.has(d.investigatorCode));
   return firstAvailable ?? PRESET_DECKS[0];
 }

@@ -3,6 +3,7 @@ import type {
   ArkhamDBDecklist,
   RawAmountChoice,
   RawAmountTarget,
+  RawCampaignStep,
   RawGame,
   RawMessage,
   RawPaymentAmountChoice,
@@ -13,6 +14,7 @@ import { tokenCount, unwrapCardContents } from './stateSerializer.js';
 
 export type QuestionCategory =
   | 'deck'
+  | 'campaign_continue'
   | 'story_read'
   | 'fast_window'
   | 'reaction_window'
@@ -1443,6 +1445,36 @@ export function formatQuestion(
     };
   }
 
+  if (curr.tag === 'ContinueCampaign') {
+    const resolved = resolveContinueCampaignStep(game, db);
+    if (resolved) {
+      return {
+        kind: 'choice',
+        rawTag: 'ContinueCampaign',
+        category: 'campaign_continue',
+        promptEn: [...promptEnParts, 'Continue campaign'].filter(Boolean).join(' — '),
+        promptZh: [...promptZhParts, '继续战役 / 进入下一剧本'].filter(Boolean).join(' — '),
+        sourceCardEn,
+        options: [
+          {
+            answerIndex: 0,
+            labelEn: resolved.labelEn,
+            labelZh: resolved.labelZh,
+            kind: 'pass',
+            rawTag: 'ContinueCampaign',
+          },
+        ],
+        isPlayerWindow: false,
+        isWindow: false,
+        selectCount: null,
+        buildAnswer: () => ({
+          tag: 'CampaignStepAnswer',
+          contents: resolved.step,
+        }),
+      };
+    }
+  }
+
   return {
     kind: 'unsupported',
     rawTag: curr.tag,
@@ -1451,4 +1483,111 @@ export function formatQuestion(
     promptZh: promptZhParts.join(' — ') || `特殊界面交互：${curr.tag}`,
     reasonZh: `当前遇到特殊交互界面（${curr.tag}），为避免误操作或卡死，AI 已自动暂停自动操作，请玩家查看或切换手动处理后再恢复。`,
   };
+}
+
+function unwrapContinueStep(step: RawCampaignStep | null | undefined): RawCampaignStep | null {
+  if (!step || typeof step !== 'object' || !step.tag) return null;
+  if (step.tag === 'ContinueCampaignStep') {
+    const next = (step.contents as { nextStep?: RawCampaignStep } | undefined)?.nextStep;
+    return next && typeof next === 'object' && next.tag ? next : null;
+  }
+  if (step.tag === 'StandaloneScenarioStep' && Array.isArray(step.contents)) {
+    const inner = step.contents[1] as RawCampaignStep | undefined;
+    if (inner?.tag === 'ContinueCampaignStep') {
+      return unwrapContinueStep(inner);
+    }
+  }
+  return null;
+}
+
+function describeCampaignStep(
+  step: RawCampaignStep,
+  db: CardDb,
+): { labelEn: string; labelZh: string } {
+  switch (step.tag) {
+    case 'PrologueStep':
+      return {
+        labelEn: 'Continue campaign: Start Prologue',
+        labelZh: '继续战役：进入序幕 / 引导故事',
+      };
+    case 'ScenarioStep':
+    case 'ScenarioStepWithOptions':
+    case 'StandaloneScenarioStep':
+    case 'StandaloneScenarioStepWithOptions': {
+      const rawId =
+        typeof step.contents === 'string'
+          ? step.contents
+          : Array.isArray(step.contents) && typeof step.contents[0] === 'string'
+            ? step.contents[0]
+            : null;
+      const scenEn = rawId ? db.getCardNameEn(rawId, rawId) : '';
+      const scenZh = rawId ? db.getCardNameZh(rawId, rawId) : '';
+      return {
+        labelEn: `Continue campaign: Next scenario${scenEn ? ` (${scenEn})` : ''}`,
+        labelZh: `继续战役 / 进入下一剧本${scenZh && scenZh !== rawId ? `（${scenZh}）` : ''}`,
+      };
+    }
+    case 'InterludeStep':
+    case 'InterludeStepPart':
+      return {
+        labelEn: 'Continue campaign: Interlude',
+        labelZh: '继续战役：进入幕间故事',
+      };
+    case 'EpilogueStep':
+      return {
+        labelEn: 'Continue campaign: Epilogue',
+        labelZh: '继续战役：进入尾声',
+      };
+    case 'ResupplyPoint':
+      return {
+        labelEn: 'Continue campaign: Resupply Point',
+        labelZh: '继续战役：进入补给点',
+      };
+    case 'CheckpointStep':
+      return {
+        labelEn: 'Continue campaign: Checkpoint',
+        labelZh: '继续战役：进入检查点',
+      };
+    case 'UpgradeDeckStep':
+      return {
+        labelEn: 'Continue campaign: Upgrade Decks',
+        labelZh: '继续战役：卡组升级阶段',
+      };
+    default:
+      return {
+        labelEn: `Continue campaign (${step.tag})`,
+        labelZh: '继续战役 / 进入下一剧本',
+      };
+  }
+}
+
+/**
+ * Mirrors backend `Entity/Answer.hs` (`CampaignStepAnswer`) & `Campaign.vue`:
+ * resolves scenario-level continuation first (`These c s` / `That s`), then campaign-level (`This c` / `These c s`).
+ */
+export function resolveContinueCampaignStep(
+  game: RawGame,
+  db: CardDb,
+): { step: RawCampaignStep; labelEn: string; labelZh: string } | null {
+  const scenario = game.scenario ?? game.mode?.That ?? game.mode?.These?.[1] ?? null;
+  const scenStep = scenario?.campaignStep ?? scenario?.step ?? null;
+
+  if (scenStep) {
+    const unwrappedScen = unwrapContinueStep(scenStep);
+    if (unwrappedScen) {
+      return { step: unwrappedScen, ...describeCampaignStep(unwrappedScen, db) };
+    }
+    if (scenStep.tag === 'ScenarioStepWithOptions' || scenStep.tag === 'ScenarioStep') {
+      return { step: scenStep, ...describeCampaignStep(scenStep, db) };
+    }
+  }
+
+  const campaign = game.campaign ?? game.mode?.This ?? game.mode?.These?.[0] ?? null;
+  const campStep = campaign?.step ?? null;
+  const unwrappedCamp = unwrapContinueStep(campStep);
+  if (unwrappedCamp) {
+    return { step: unwrappedCamp, ...describeCampaignStep(unwrappedCamp, db) };
+  }
+
+  return null;
 }

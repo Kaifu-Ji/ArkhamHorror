@@ -210,12 +210,19 @@ export interface RawSkillTest {
   source?: { tag?: string; contents?: unknown };
 }
 
+export interface RawCampaignStep {
+  tag: string;
+  contents?: unknown;
+}
+
 export interface RawScenario {
   id: string;
   name?: RawName;
   difficulty?: string;
   reference?: string;
   started?: boolean;
+  campaignStep?: RawCampaignStep | null;
+  step?: RawCampaignStep | null;
   chaosBag?: {
     chaosTokens?: RawChaosToken[];
   };
@@ -257,12 +264,12 @@ export interface RawGame {
   acts: Record<string, RawAct>;
   agendas: Record<string, RawAgenda>;
   mode?: {
-    This?: { id?: string; name?: string; difficulty?: string; step?: unknown; log?: unknown; chaosBag?: string[] };
+    This?: { id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown; chaosBag?: string[] };
     That?: RawScenario;
-    These?: [{ id?: string; name?: string; difficulty?: string; step?: unknown; log?: unknown }, RawScenario];
+    These?: [{ id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown }, RawScenario];
   } | null;
   scenario?: RawScenario | null;
-  campaign?: { id?: string; name?: string; difficulty?: string; step?: unknown; log?: unknown } | null;
+  campaign?: { id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown } | null;
   question: Record<string, RawQuestion>;
   skillTest?: RawSkillTest | null;
   skillTestResults?: {
@@ -386,4 +393,5 @@ export type AnswerPayload =
   | { tag: 'OrderedAnswer'; contents: { choices: number[]; playerId: string; questionVersion: number } }
   | { tag: 'AmountsAnswer'; contents: { amounts: Record<string, number>; questionVersion: number; playerId: string } }
   | { tag: 'PaymentAmountsAnswer'; contents: { amounts: Record<string, number>; questionVersion: number; playerId: string } }
-  | { tag: 'DeckListAnswer'; deckList: ArkhamDBDecklist; playerId: string };
+  | { tag: 'DeckListAnswer'; deckList: ArkhamDBDecklist; playerId: string }
+  | { tag: 'CampaignStepAnswer'; contents: RawCampaignStep };

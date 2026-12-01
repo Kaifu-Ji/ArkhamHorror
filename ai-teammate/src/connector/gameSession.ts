@@ -35,6 +35,7 @@ export class AiGameSession {
 
   private presetDeckId: string;
   private mode: PlayMode;
+  private modeBeforeUnsupported: PlayMode | null = null;
   private activity: SessionActivity = 'idle';
   private lastActionLabel: string | null = null;
   private lastError: string | null = null;
@@ -121,6 +122,7 @@ export class AiGameSession {
   setMode(newMode: PlayMode): SessionStatusSnapshot {
     const prev = this.mode;
     this.mode = newMode;
+    this.modeBeforeUnsupported = null;
     this.unsupportedNotice = null;
     if (newMode === 'paused') {
       this.activity = 'idle';
@@ -129,11 +131,11 @@ export class AiGameSession {
         void this.confirmSuggestion();
         return this.getStatus();
       }
-      if (this.latestGame && prev !== 'auto') {
+      if (this.latestGame && (prev !== 'auto' || this.activity === 'paused_unsupported')) {
         this.lastSubmittedQuestionKey = null;
         this.scheduleQuestionCheck(this.latestGame);
       }
-    } else if (newMode === 'suggest' && prev === 'paused' && this.latestGame) {
+    } else if (newMode === 'suggest' && (prev === 'paused' || this.activity === 'paused_unsupported') && this.latestGame) {
       this.lastSubmittedQuestionKey = null;
       this.scheduleQuestionCheck(this.latestGame);
     }
@@ -156,6 +158,14 @@ export class AiGameSession {
     this.lastSubmittedQuestionKey = null;
     this.handlingQuestionKey = null;
     this.pendingSuggestion = null;
+    // If the session was auto-paused by an unsupported prompt, restore its prior mode so a
+    // reconnect/resync (or updated code) can immediately process the pending question.
+    if (this.activity === 'paused_unsupported' || this.unsupportedNotice) {
+      this.mode = this.modeBeforeUnsupported ?? 'auto';
+      this.modeBeforeUnsupported = null;
+      this.unsupportedNotice = null;
+      this.activity = 'idle';
+    }
     this.handleIncomingGame(fetched.game);
     return this.getStatus();
   }
@@ -456,6 +466,9 @@ export class AiGameSession {
 
       // 1. Unsupported rare Question -> pause gracefully, notify user, never soft-lock
       if (formatted.kind === 'unsupported') {
+        if (this.mode !== 'paused') {
+          this.modeBeforeUnsupported = this.mode;
+        }
         this.mode = 'paused';
         this.activity = 'paused_unsupported';
         this.unsupportedNotice = formatted.reasonZh;
@@ -466,10 +479,17 @@ export class AiGameSession {
 
       // 2. Deck selection (ChooseDeck / ChooseJoinDeck)
       if (formatted.kind === 'deck') {
+        const seatedInvestigators = Object.values(game.investigators ?? {});
         const existingCodes = [
-          ...Object.values(game.investigators ?? {}).map((i) => i.cardCode),
+          ...seatedInvestigators.map((i) => i.cardCode),
           ...formatted.usedInvestigators,
         ];
+        const partnerHints = seatedInvestigators.map((i) => ({
+          cardCode: i.cardCode,
+          classSymbol: i.class ?? null,
+          combat: i.combat ?? null,
+          intellect: i.intellect ?? null,
+        }));
         const otherPlayersChoosingDeck = Object.entries(game.question ?? {}).some(
           ([pid, q]) => pid !== this.playerId && (q?.tag === 'ChooseDeck' || q?.tag === 'ChooseJoinDeck'),
         );
@@ -482,7 +502,7 @@ export class AiGameSession {
             this.memoryStore.appendChat(
               this.gameId,
               'assistant',
-              '等你先选好你的调查员，我会自动为你匹配最佳互补搭档（例如你选罗兰我选黛西）！',
+              '等你先选好你的调查员，我会按职阶自动为你匹配互补搭档（守护者/战斗型配黛西，探求者/线索型配罗兰）！',
               { tier: 'L0' },
             );
           }
@@ -493,13 +513,13 @@ export class AiGameSession {
 
         const chosenPreset =
           this.presetDeckId === 'auto'
-            ? recommendPartnerDeck(existingCodes)
+            ? recommendPartnerDeck(existingCodes, { partners: partnerHints, cardDb: this.db })
             : getPresetDeck(this.presetDeckId);
 
         // Avoid duplicate investigator collision if user picked the same one
         const takenSet = new Set(existingCodes.map((c) => c.replace(/^c/, '')));
         const finalPreset = takenSet.has(chosenPreset.investigatorCode)
-          ? recommendPartnerDeck(existingCodes)
+          ? recommendPartnerDeck(existingCodes, { partners: partnerHints, cardDb: this.db })
           : chosenPreset;
 
         this.presetDeckId = finalPreset.id;

@@ -148,6 +148,92 @@ test('ChoiceFormatter translates Read, ChooseDeck, ChooseAmounts, and ChoosePaym
   });
 });
 
+test('ChoiceFormatter translates ContinueCampaign into CampaignStepAnswer for Prologue, Scenario, Standalone, and Scenario-first priority', () => {
+  const prologueGame: RawGame = {
+    ...baseGame,
+    phase: 'CampaignPhase',
+    mode: {
+      This: {
+        id: '02',
+        name: 'The Dunwich Legacy',
+        step: {
+          tag: 'ContinueCampaignStep',
+          contents: {
+            canUpgradeDecks: false,
+            canChooseSideStory: false,
+            chooseSideStory: false,
+            nextStep: { tag: 'PrologueStep' },
+          },
+        },
+      },
+    },
+  };
+
+  const formattedPrologue = formatQuestion({ tag: 'ContinueCampaign' }, prologueGame, 'p2', db);
+  assert.equal(formattedPrologue.kind, 'choice');
+  assert.equal(formattedPrologue.category, 'campaign_continue');
+  assert.equal(formattedPrologue.options.length, 1);
+  assert.match(formattedPrologue.options[0].labelZh, /继续战役/);
+  assert.deepEqual(formattedPrologue.buildAnswer(0), {
+    tag: 'CampaignStepAnswer',
+    contents: { tag: 'PrologueStep' },
+  });
+
+  // StandaloneScenarioStep wrapping ContinueCampaignStep
+  const standaloneGame: RawGame = {
+    ...baseGame,
+    phase: 'CampaignPhase',
+    mode: {
+      This: {
+        step: {
+          tag: 'StandaloneScenarioStep',
+          contents: [
+            'c81001',
+            {
+              tag: 'ContinueCampaignStep',
+              contents: { nextStep: { tag: 'ScenarioStep', contents: 'c01104' } },
+            },
+          ],
+        },
+      },
+    },
+  };
+  const formattedStandalone = formatQuestion({ tag: 'ContinueCampaign' }, standaloneGame, 'p2', db);
+  assert.equal(formattedStandalone.kind, 'choice');
+  assert.deepEqual(formattedStandalone.buildAnswer(0), {
+    tag: 'CampaignStepAnswer',
+    contents: { tag: 'ScenarioStep', contents: 'c01104' },
+  });
+
+  // Scenario continuation takes precedence over campaign continuation (These c s)
+  const bothGame: RawGame = {
+    ...baseGame,
+    mode: {
+      These: [
+        {
+          step: {
+            tag: 'ContinueCampaignStep',
+            contents: { nextStep: { tag: 'EpilogueStep' } },
+          },
+        },
+        {
+          id: 'c88001',
+          campaignStep: {
+            tag: 'ContinueCampaignStep',
+            contents: { nextStep: { tag: 'CheckpointStep', contents: 1 } },
+          },
+        },
+      ],
+    },
+  };
+  const formattedBoth = formatQuestion({ tag: 'ContinueCampaign' }, bothGame, 'p2', db);
+  assert.equal(formattedBoth.kind, 'choice');
+  assert.deepEqual(formattedBoth.buildAnswer(0), {
+    tag: 'CampaignStepAnswer',
+    contents: { tag: 'CheckpointStep', contents: 1 },
+  });
+});
+
 test('ChoiceFormatter gracefully returns unsupported for rare custom UI questions so game never soft-locks', () => {
   const rareQ: RawQuestion = { tag: 'PickScenarioSpecific', contents: { foo: 'bar' } };
   const formatted = formatQuestion(rareQ, baseGame, 'p2', db);
