@@ -1,0 +1,331 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { CardDb } from '../src/data/cardDb.js';
+import { serializeGameState } from '../src/translator/stateSerializer.js';
+import type { RawGame } from '../src/types/arkham.js';
+
+const testDb = CardDb.fromInMemory(
+  [
+    {
+      code: '01001',
+      name: 'Roland Banks',
+      real_name: 'Roland Banks',
+      text: '[reaction] After you defeat an enemy: Discover 1 clue at your location.',
+    },
+    {
+      code: '01002',
+      name: 'Daisy Walker',
+      real_name: 'Daisy Walker',
+      text: 'You may take an additional action during your turn, which can only be used on Tome abilities.',
+    },
+    {
+      code: '01087',
+      name: 'Flashlight',
+      real_name: 'Flashlight',
+      cost: 2,
+      skill_intellect: 1,
+      text: 'Uses (3 supplies). [action] Spend 1 supply: Investigate. Your location gets -2 shroud.',
+    },
+    {
+      code: '01020',
+      name: 'Machete',
+      real_name: 'Machete',
+      cost: 3,
+      skill_combat: 1,
+      text: '[action] Fight. +1 combat and +1 damage if engaged only with that enemy.',
+    },
+    {
+      code: '01111',
+      name: 'Study',
+      real_name: 'Study',
+      text: 'Revealed secret study text with clues.',
+      back_text: 'Unrevealed locked study door.',
+    },
+    {
+      code: '01112',
+      name: 'Hallway',
+      real_name: 'Hallway',
+      text: 'SECRET FRONT HALLWAY TEXT SHOULD NOT LEAK WHEN UNREVEALED',
+      back_text: 'Dark narrow hallway back side.',
+    },
+    {
+      code: '01159',
+      name: 'Ghoul Minion',
+      real_name: 'Ghoul Minion',
+      traits: 'Humanoid. Monster. Ghoul.',
+      text: 'Hunter. Retaliate.',
+      health: 2,
+      enemy_fight: 2,
+      enemy_evade: 2,
+      enemy_damage: 1,
+      enemy_horror: 1,
+    },
+    {
+      code: '01089',
+      name: 'Guts',
+      real_name: 'Guts',
+      text: 'PARTNER SECRET HAND CARD SHOULD NEVER APPEAR',
+    },
+    {
+      code: '01090',
+      name: 'Perception',
+      real_name: 'Perception',
+      text: 'HIDDEN DECK TOP CARD SHOULD NEVER APPEAR',
+    },
+    {
+      code: '01164',
+      name: 'Rotting Remains',
+      real_name: 'Rotting Remains',
+      text: 'HIDDEN ENCOUNTER DECK CARD SHOULD NEVER APPEAR',
+    },
+  ],
+  [
+    { code: '01001', name: '罗兰·班克斯', real_name: 'Roland Banks' },
+    { code: '01002', name: '黛西·沃克', real_name: 'Daisy Walker' },
+    { code: '01087', name: '手电筒', real_name: 'Flashlight' },
+    { code: '01020', name: '大砍刀', real_name: 'Machete' },
+    { code: '01111', name: '书房', real_name: 'Study' },
+    { code: '01112', name: '走廊', real_name: 'Hallway' },
+    { code: '01159', name: '食尸鬼随从', real_name: 'Ghoul Minion' },
+  ],
+);
+
+function buildSampleGame(): RawGame {
+  return {
+    id: 'game-1',
+    name: 'The Gathering',
+    gameState: { tag: 'IsActive' },
+    phase: 'InvestigationPhase',
+    activeInvestigatorId: '01001',
+    scenarioSteps: 14,
+    totalDoom: 2,
+    totalClues: 3,
+    encounterDeckSize: 18,
+    investigators: {
+      '01001': {
+        id: '01001',
+        playerId: 'ai-player',
+        cardCode: '01001',
+        health: 9,
+        sanity: 5,
+        willpower: 3,
+        intellect: 3,
+        combat: 4,
+        agility: 2,
+        modifiedWillpower: 4,
+        modifiedIntellect: 3,
+        modifiedCombat: 6,
+        modifiedAgility: 2,
+        tokens: { Damage: 1, Horror: 1, Resource: 4, Clue: 1 },
+        location: 'loc-study',
+        remainingActions: 3,
+        engagedEnemies: ['enemy-1'],
+        assets: ['asset-1'],
+        hand: [
+          { tag: 'PlayerCard', contents: { id: 'card-hand-1', cardCode: '01087' } },
+          { tag: 'PlayerCard', contents: { id: 'card-facedown', cardCode: '01090', facedown: true } },
+        ],
+        deck: [{ id: 'deck-top-1', cardCode: '01090' }],
+        deckSize: 22,
+        connectedLocations: ['loc-hall'],
+        playProhibitions: [['card-hand-1', []]],
+      },
+      '01002': {
+        id: '01002',
+        playerId: 'human-player',
+        cardCode: '01002',
+        health: 5,
+        sanity: 9,
+        willpower: 3,
+        intellect: 5,
+        combat: 2,
+        agility: 2,
+        tokens: { Resource: 5, Clue: 2 },
+        location: 'loc-study',
+        remainingActions: 3,
+        engagedEnemies: [],
+        assets: [],
+        hand: [{ tag: 'PlayerCard', contents: { id: 'partner-secret', cardCode: '01089' } }],
+        deckSize: 24,
+      },
+    },
+    locations: {
+      'loc-study': {
+        id: 'loc-study',
+        cardCode: '01111',
+        revealed: true,
+        modifiedShroud: 2,
+        printedShroud: 2,
+        tokens: { Clue: 2 },
+        investigators: ['01001', '01002'],
+        connectedLocations: ['loc-hall'],
+      },
+      'loc-hall': {
+        id: 'loc-hall',
+        cardCode: '01112',
+        revealed: false,
+        modifiedShroud: null,
+        tokens: {},
+        investigators: [],
+        connectedLocations: ['loc-study'],
+      },
+    },
+    enemies: {
+      'enemy-1': {
+        id: 'enemy-1',
+        cardCode: '01159',
+        modifiedFight: 3,
+        modifiedHealth: 2,
+        modifiedEvade: 2,
+        healthDamage: 1,
+        sanityDamage: 1,
+        exhausted: false,
+        engagedInvestigators: ['01001'],
+        placement: { tag: 'InThreatArea', contents: '01001' },
+      },
+    },
+    assets: {
+      'asset-1': {
+        id: 'asset-1',
+        cardCode: '01020',
+        controller: '01001',
+        tokens: {},
+      },
+    },
+    acts: {},
+    agendas: {
+      '01105': {
+        id: '01105',
+        doom: 2,
+        modifiedDoomThreshold: 3,
+      },
+    },
+    scenario: {
+      id: '01104',
+      name: { title: 'The Gathering' },
+      chaosBag: {
+        chaosTokens: [{ face: 'Zero' }, { face: 'MinusOne' }, { face: 'AutoFail' }],
+      },
+      encounterDeck: [{ id: 'enc-top', cardCode: '01164' }],
+    },
+    skillTest: {
+      investigator: '01001',
+      type: { tag: 'SkillSkillTestType', contents: 'SkillCombat' },
+      modifiedDifficulty: 3,
+      modifiedSkillValue: 5,
+      step: 'CommitCardsFromHandToSkillTestStep',
+      valueBreakdown: {
+        skillValue: 5,
+        difficulty: 3,
+        failTies: false,
+        tokens: [
+          { face: 'Zero', count: 2, value: 0, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'MinusTwo', count: 1, value: -2, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'AutoFail', count: 1, value: null, autoFail: true, autoSuccess: false, revealsAnother: false },
+        ],
+      },
+    },
+    question: {},
+  };
+}
+
+test('StateSerializer uses engine-computed stats, calculates skill test win rate, builds EN->ZH glossary, and detects keywords', () => {
+  const result = serializeGameState(buildSampleGame(), 'ai-player', testDb);
+
+  // Engine-computed modified skills & enemy stats
+  assert.match(result.summaryEn, /Willpower 4 \/ Intellect 3 \/ Combat 6 \/ Agility 2/);
+  assert.match(result.summaryEn, /Ghoul Minion \[Fight 3 \/ HP 2\/2 \/ Evade 2/);
+  // Exact chaos bag pass rate: 3 of 4 tokens pass = 75%
+  assert.equal(result.skillTestWinRate, 0.75);
+  assert.match(result.summaryEn, /pass rate 75%/);
+  // Play prohibition surfaced
+  assert.match(result.summaryEn, /PLAY-BANNED/);
+  // Glossary maps English -> Chinese UI names
+  assert.ok(result.glossaryLines.some((l) => l.includes('Flashlight = 手电筒')));
+  assert.ok(result.glossaryLines.some((l) => l.includes('Ghoul Minion = 食尸鬼随从')));
+  // On-demand keywords detected (Hunter + Retaliate on Ghoul Minion)
+  const kwIds = result.detectedKeywords.map((k) => k.id);
+  assert.ok(kwIds.includes('hunter'));
+  assert.ok(kwIds.includes('retaliate'));
+  // Crisis detection (agenda 2/3 doom + engaged ready enemy)
+  assert.equal(result.isCrisis, true);
+});
+
+test('StateSerializer strictly strips hidden deck order, encounter deck, partner hand, facedown cards, and unrevealed location fronts', () => {
+  const result = serializeGameState(buildSampleGame(), 'ai-player', testDb);
+
+  // Partner's secret hand card must NEVER appear
+  assert.ok(!result.summaryEn.includes('PARTNER SECRET HAND CARD'));
+  assert.ok(!result.summaryEn.includes('Guts'));
+  // AI's unrevealed deck ordering must NEVER appear
+  assert.ok(!result.summaryEn.includes('HIDDEN DECK TOP CARD'));
+  assert.ok(!result.summaryEn.includes('Perception'));
+  // Encounter deck contents must NEVER appear
+  assert.ok(!result.summaryEn.includes('HIDDEN ENCOUNTER DECK CARD'));
+  assert.ok(!result.summaryEn.includes('Rotting Remains'));
+  // Unrevealed location front text must NEVER appear (only back text allowed)
+  assert.ok(!result.summaryEn.includes('SECRET FRONT HALLWAY TEXT'));
+  assert.ok(result.summaryEn.includes('Dark narrow hallway back side.'));
+  // Facedown card in hand is masked
+  assert.ok(result.summaryEn.includes('[Facedown Card]'));
+});
+
+test('StateSerializer parses raw Haskell wire format (tuple tokens, placement AtLocation, mode.These)', () => {
+  const wireGame: RawGame = {
+    id: 'wire-1',
+    gameState: { tag: 'IsActive' },
+    phase: 'InvestigationPhase',
+    activeInvestigatorId: 'c01002',
+    scenarioSteps: 9,
+    totalDoom: 0,
+    totalClues: 0,
+    investigators: {
+      c01002: {
+        id: 'c01002',
+        playerId: 'ai-p',
+        cardCode: 'c01002',
+        health: 5,
+        sanity: 9,
+        willpower: 3,
+        intellect: 5,
+        combat: 2,
+        agility: 2,
+        modifiedIntellect: 5,
+        tokens: [['Resource', 5], ['Clue', 1]],
+        placement: { tag: 'AtLocation', contents: 'loc-study' },
+        remainingActions: 3,
+        hand: [],
+      },
+    },
+    locations: {
+      'loc-study': {
+        id: 'loc-study',
+        cardCode: 'c01111',
+        revealed: true,
+        modifiedShroud: 2,
+        tokens: [['Clue', 4]],
+        investigators: ['c01002'],
+        connectedLocations: [],
+      },
+    },
+    enemies: {},
+    assets: {},
+    acts: {},
+    agendas: {},
+    mode: {
+      These: [
+        { id: '01', name: 'Night of the Zealot' },
+        { id: '01104', name: { title: 'The Gathering' }, chaosBag: { chaosTokens: [{ face: 'Zero' }] } },
+      ],
+    },
+    question: {},
+  };
+
+  const result = serializeGameState(wireGame, 'ai-p', testDb);
+  assert.match(result.summaryEn, /Location: Study/);
+  assert.match(result.summaryEn, /Resources: 5/);
+  assert.match(result.summaryEn, /Clues: 1/);
+  assert.match(result.summaryEn, /Study: Shroud=2, Clues=4/);
+  assert.match(result.compactStateForL1, /Loc=Study\(Shroud=2,Clues=4\)/);
+  assert.match(result.compactStateForL1, /Res=5 Clues=1/);
+});

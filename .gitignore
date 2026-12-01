@@ -13,6 +13,10 @@ dist/*
 .env.local
 .env.*.local
 
+# Local AI teammate runtime data & build output
+ai-teammate/data/
+ai-teammate/dist/
+
 # Log files
 npm-debug.log*
 yarn-debug.log*

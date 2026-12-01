@@ -1,0 +1,1454 @@
+import type {
+  AnswerPayload,
+  ArkhamDBDecklist,
+  RawAmountChoice,
+  RawAmountTarget,
+  RawGame,
+  RawMessage,
+  RawPaymentAmountChoice,
+  RawQuestion,
+} from '../types/arkham.js';
+import { CardDb, cleanCardText } from '../data/cardDb.js';
+import { tokenCount, unwrapCardContents } from './stateSerializer.js';
+
+export type QuestionCategory =
+  | 'deck'
+  | 'story_read'
+  | 'fast_window'
+  | 'reaction_window'
+  | 'skill_commit'
+  | 'action_turn'
+  | 'damage_horror'
+  | 'mulligan'
+  | 'amounts'
+  | 'payment_amounts'
+  | 'encounter_choice'
+  | 'general'
+  | 'unsupported';
+
+export interface FormattedOption {
+  /** Exact integer to send in Answer.contents.choice. */
+  answerIndex: number;
+  /** Concise English label fed into System 1 & System 2. */
+  labelEn: string;
+  /** Official English rules text / stats of the involved card/entity for AI reasoning. */
+  detailEn?: string;
+  /** Natural Chinese label shown to the user in UI / decision logs. */
+  labelZh: string;
+  /** Semantic hint for L0/L1/L2 routing. */
+  kind:
+    | 'pass'
+    | 'end_turn'
+    | 'start_test'
+    | 'apply_results'
+    | 'action'
+    | 'fast_or_reaction'
+    | 'commit'
+    | 'assign_damage_horror'
+    | 'auto_all'
+    | 'other';
+  rawTag: string;
+}
+
+export interface FormattedChoiceQuestion {
+  kind: 'choice';
+  rawTag: string;
+  category: QuestionCategory;
+  promptEn: string;
+  promptZh: string;
+  sourceCardEn: string | null;
+  options: FormattedOption[];
+  isPlayerWindow: boolean;
+  isWindow: boolean;
+  selectCount: number | null;
+  buildAnswer: (answerIndex: number) => AnswerPayload;
+}
+
+export interface FormattedDeckQuestion {
+  kind: 'deck';
+  rawTag: 'ChooseDeck' | 'ChooseJoinDeck';
+  category: 'deck';
+  promptEn: string;
+  promptZh: string;
+  usedInvestigators: string[];
+  buildAnswer: (deckList: ArkhamDBDecklist) => AnswerPayload;
+}
+
+export interface AmountSlotInfo {
+  choiceId: string;
+  labelEn: string;
+  labelZh: string;
+  minBound: number;
+  maxBound: number;
+}
+
+export interface FormattedAmountsQuestion {
+  kind: 'amounts' | 'payment_amounts';
+  rawTag: 'ChooseAmounts' | 'ChoosePaymentAmounts';
+  category: 'amounts' | 'payment_amounts';
+  promptEn: string;
+  promptZh: string;
+  target: RawAmountTarget | null;
+  targetDescEn: string;
+  targetDescZh: string;
+  slots: AmountSlotInfo[];
+  buildAnswer: (amounts: Record<string, number>) => AnswerPayload;
+}
+
+export interface FormattedUnsupportedQuestion {
+  kind: 'unsupported';
+  rawTag: string;
+  category: 'unsupported';
+  promptEn: string;
+  promptZh: string;
+  reasonZh: string;
+}
+
+export type FormattedQuestion =
+  | FormattedChoiceQuestion
+  | FormattedDeckQuestion
+  | FormattedAmountsQuestion
+  | FormattedUnsupportedQuestion;
+
+const ACTION_ZH: Record<string, string> = {
+  Investigate: '调查',
+  Fight: '攻击',
+  Evade: '躲避',
+  Move: '移动',
+  Engage: '交战',
+  Play: '打出卡牌',
+  Draw: '抽牌',
+  Resource: '获取资源',
+  Activate: '启动能力',
+  Parley: '谈判',
+  Resign: '撤退',
+  Explore: '探索',
+  Circle: '结阵',
+};
+
+const SKILL_EN: Record<string, string> = {
+  SkillWillpower: 'Willpower',
+  SkillIntellect: 'Intellect',
+  SkillCombat: 'Combat',
+  SkillAgility: 'Agility',
+  SkillWild: 'Wild',
+};
+
+const SKILL_ZH: Record<string, string> = {
+  SkillWillpower: '意志',
+  SkillIntellect: '知识',
+  SkillCombat: '战斗',
+  SkillAgility: '敏捷',
+  SkillWild: '任意',
+};
+
+const TOKEN_TYPE_EN: Record<string, string> = {
+  ResourceToken: 'Gain 1 Resource',
+  ClueToken: 'Clue',
+  DamageToken: 'Assign 1 Damage',
+  HorrorToken: 'Assign 1 Horror',
+  DoomToken: 'Doom',
+};
+
+const TOKEN_TYPE_ZH: Record<string, string> = {
+  ResourceToken: '获取1点资源',
+  ClueToken: '线索',
+  DamageToken: '分配1点伤害',
+  HorrorToken: '分配1点恐惧',
+  DoomToken: '毁灭标记',
+};
+
+const TOKEN_FACE_EN: Record<string, string> = {
+  PlusOne: '+1',
+  Zero: '0',
+  MinusOne: '-1',
+  MinusTwo: '-2',
+  MinusThree: '-3',
+  MinusFour: '-4',
+  MinusFive: '-5',
+  MinusSix: '-6',
+  MinusSeven: '-7',
+  MinusEight: '-8',
+  Skull: 'Skull',
+  Cultist: 'Cultist',
+  Tablet: 'Tablet',
+  ElderThing: 'ElderThing',
+  AutoFail: 'AutoFail',
+  ElderSign: 'ElderSign',
+  BlessToken: 'Bless',
+  CurseToken: 'Curse',
+  FrostToken: 'Frost',
+};
+
+const TOKEN_FACE_ZH: Record<string, string> = {
+  PlusOne: '+1',
+  Zero: '0',
+  MinusOne: '-1',
+  MinusTwo: '-2',
+  MinusThree: '-3',
+  MinusFour: '-4',
+  MinusFive: '-5',
+  MinusSix: '-6',
+  MinusSeven: '-7',
+  MinusEight: '-8',
+  Skull: '骷髅',
+  Cultist: '异教徒',
+  Tablet: '石碑',
+  ElderThing: '古神',
+  AutoFail: '触手',
+  ElderSign: '旧印',
+  BlessToken: '祝福',
+  CurseToken: '诅咒',
+  FrostToken: '霜冻',
+};
+
+export function amountTargetUnmet(target: RawAmountTarget | null | undefined, total: number): boolean {
+  if (!target) return false;
+  switch (target.tag) {
+    case 'MaxAmountTarget':
+      return target.contents ? total > target.contents : false;
+    case 'MinAmountTarget':
+      return target.contents ? total < target.contents : false;
+    case 'TotalAmountTarget':
+      return target.contents ? total !== target.contents : false;
+    case 'AmountOneOf':
+      return target.contents.length > 0 ? !target.contents.includes(total) : false;
+    default:
+      return false;
+  }
+}
+
+export function describeAmountTargetEn(target: RawAmountTarget | null | undefined): string {
+  if (!target) return 'No total constraint (choose within min/max per slot)';
+  switch (target.tag) {
+    case 'MaxAmountTarget':
+      return `Total must be <= ${target.contents}`;
+    case 'MinAmountTarget':
+      return `Total must be >= ${target.contents}`;
+    case 'TotalAmountTarget':
+      return `Total must equal exactly ${target.contents}`;
+    case 'AmountOneOf':
+      return `Total must be one of [${target.contents.join(', ')}]`;
+    default:
+      return 'Allocate amounts within bounds';
+  }
+}
+
+export function describeAmountTarget(target: RawAmountTarget | null | undefined): string {
+  if (!target) return '无总数限制（各选项在最小/最大值间自选）';
+  switch (target.tag) {
+    case 'MaxAmountTarget':
+      return `总数不超过 ${target.contents}`;
+    case 'MinAmountTarget':
+      return `总数不少于 ${target.contents}`;
+    case 'TotalAmountTarget':
+      return `总数必须恰好等于 ${target.contents}`;
+    case 'AmountOneOf':
+      return `总数必须为 [${target.contents.join(', ')}] 之一`;
+    default:
+      return '按要求分配数量';
+  }
+}
+
+export function computeValidAmountsFallback(
+  slots: AmountSlotInfo[],
+  target: RawAmountTarget | null | undefined,
+): Record<string, number> | null {
+  const result: Record<string, number> = {};
+  for (const s of slots) {
+    result[s.choiceId] = s.minBound;
+  }
+  let total = Object.values(result).reduce((a, b) => a + b, 0);
+  if (!amountTargetUnmet(target, total)) return result;
+
+  let goal = total;
+  if (target?.tag === 'TotalAmountTarget' || target?.tag === 'MinAmountTarget') {
+    goal = target.contents;
+  } else if (target?.tag === 'AmountOneOf' && target.contents.length > 0) {
+    const sorted = [...target.contents].sort((a, b) => a - b);
+    goal = sorted.find((v) => v >= total) ?? sorted[0];
+  }
+
+  for (const s of slots) {
+    if (total >= goal) break;
+    const add = Math.min(s.maxBound - result[s.choiceId], goal - total);
+    if (add > 0) {
+      result[s.choiceId] += add;
+      total += add;
+    }
+  }
+
+  return amountTargetUnmet(target, total) ? null : result;
+}
+
+export function validateAmountsSelection(
+  slots: AmountSlotInfo[],
+  target: RawAmountTarget | null | undefined,
+  candidate: Record<string, number>,
+): Record<string, number> | null {
+  const out: Record<string, number> = {};
+  let total = 0;
+  for (const s of slots) {
+    const raw = candidate[s.choiceId];
+    const n = typeof raw === 'number' && Number.isInteger(raw) ? raw : s.minBound;
+    if (n < s.minBound || n > s.maxBound) return null;
+    out[s.choiceId] = n;
+    total += n;
+  }
+  if (amountTargetUnmet(target, total)) return null;
+  return out;
+}
+
+function findCardCodeById(game: RawGame, id: string): string | null {
+  if (game.cards?.[id]) {
+    const cc = unwrapCardContents(game.cards[id]);
+    if (!cc.facedown) return cc.cardCode;
+  }
+  if (game.assets[id]) return game.assets[id].cardCode;
+  if (game.enemies[id]) return game.enemies[id].cardCode;
+  if (game.locations[id]) return game.locations[id].cardCode;
+  if (game.investigators[id]) return game.investigators[id].cardCode;
+  if (game.treacheries?.[id]) return game.treacheries[id].cardCode;
+  if (game.events?.[id]) return game.events[id].cardCode;
+  if (game.skills?.[id]) return game.skills[id].cardCode;
+  for (const inv of Object.values(game.investigators ?? {})) {
+    for (const c of inv.hand ?? []) {
+      const cc = unwrapCardContents(c);
+      if (cc.id === id && !cc.facedown) return cc.cardCode;
+    }
+    for (const c of inv.discard ?? []) {
+      if (c.id === id && !c.facedown) return c.cardCode;
+    }
+  }
+  return null;
+}
+
+function resolveSourceCard(
+  source: { tag: string; contents?: unknown } | null | undefined,
+  game: RawGame,
+  db: CardDb,
+): { code: string | null; nameEn: string; nameZh: string; textEn: string } | null {
+  if (!source) return null;
+  const c = source.contents;
+  let code: string | null = null;
+  if (typeof c === 'string') {
+    code = findCardCodeById(game, c) ?? (db.getCardEn(c) ? c : null);
+  } else if (Array.isArray(c) && typeof c[0] === 'string') {
+    code = findCardCodeById(game, c[0]) ?? (db.getCardEn(c[0]) ? c[0] : null);
+  } else if (c && typeof c === 'object' && 'source' in (c as Record<string, unknown>)) {
+    return resolveSourceCard((c as { source: { tag: string; contents?: unknown } }).source, game, db);
+  }
+  if (!code) return null;
+  return {
+    code,
+    nameEn: db.getCardNameEn(code),
+    nameZh: db.getCardNameZh(code),
+    textEn: db.getCardTextEn(code),
+  };
+}
+
+function extractFlavorText(flavor: unknown, db: CardDb, lang: 'en' | 'zh'): string {
+  if (!flavor || typeof flavor !== 'object') return '';
+  const f = flavor as { title?: string | null; body?: unknown[] };
+  const parts: string[] = [];
+  if (f.title) parts.push(db.translateI18n(f.title, lang));
+  if (Array.isArray(f.body)) {
+    for (const entry of f.body) {
+      if (typeof entry === 'string') {
+        parts.push(db.translateI18n(entry, lang));
+      } else if (entry && typeof entry === 'object') {
+        const e = entry as { tag?: string; contents?: unknown };
+        if (typeof e.contents === 'string') {
+          parts.push(db.translateI18n(e.contents, lang));
+        } else if (e.tag === 'I18nEntry' && typeof e.contents === 'string') {
+          parts.push(db.translateI18n(`$${e.contents}`, lang));
+        }
+      }
+    }
+  }
+  return parts.filter(Boolean).join(' ').slice(0, 320);
+}
+
+function extractAbilityActions(actions: unknown, lang: 'en' | 'zh'): string[] {
+  if (!actions) return [];
+  if (typeof actions === 'string') return [lang === 'zh' ? (ACTION_ZH[actions] ?? actions) : actions];
+  if (Array.isArray(actions)) return actions.flatMap((a) => extractAbilityActions(a, lang));
+  if (typeof actions === 'object') {
+    const obj = actions as { tag?: string; contents?: unknown };
+    if (obj.tag === 'SingleAction' && typeof obj.contents === 'string') {
+      return [lang === 'zh' ? (ACTION_ZH[obj.contents] ?? obj.contents) : obj.contents];
+    }
+    if (obj.tag === 'AndActions' || obj.tag === 'OrActions') {
+      return extractAbilityActions(obj.contents, lang);
+    }
+  }
+  return [];
+}
+
+function describeCost(cost: unknown, lang: 'en' | 'zh'): string {
+  if (!cost || typeof cost !== 'object') return '';
+  const c = cost as { tag?: string; contents?: unknown };
+  switch (c.tag) {
+    case 'Free':
+      return lang === 'zh' ? '免费' : 'Free';
+    case 'ActionCost':
+      return lang === 'zh' ? `${c.contents ?? 1}行动` : `${c.contents ?? 1} Action`;
+    case 'ResourceCost':
+      return lang === 'zh' ? `${c.contents ?? 1}资源` : `${c.contents ?? 1} Resource`;
+    case 'ExhaustCost':
+      return lang === 'zh' ? '横置' : 'Exhaust';
+    case 'DiscardFromCost':
+    case 'DiscardCost':
+      return lang === 'zh' ? '弃置' : 'Discard';
+    case 'UseCost':
+      return lang === 'zh' ? '消耗充能/弹药' : 'Spend Use';
+    case 'ClueCost':
+      return lang === 'zh' ? '花费线索' : 'Spend Clue';
+    case 'Costs':
+      return Array.isArray(c.contents)
+        ? c.contents.map((x) => describeCost(x, lang)).filter(Boolean).join('+')
+        : '';
+    default:
+      return '';
+  }
+}
+
+function describeTarget(
+  target: { tag: string; contents?: unknown; label?: string; innerTag?: string } | undefined,
+  game: RawGame,
+  db: CardDb,
+  rawMessages?: unknown[],
+): { labelEn: string; labelZh: string; detailEn?: string; kind: FormattedOption['kind'] } {
+  if (!target) return { labelEn: 'Select target', labelZh: '选择目标', kind: 'other' };
+
+  const msgTags = Array.isArray(rawMessages)
+    ? rawMessages
+        .map((m) => (m && typeof m === 'object' ? String((m as { tag?: string }).tag ?? '') : ''))
+        .filter(Boolean)
+    : [];
+
+  let prefixEn = '';
+  let prefixZh = '';
+  let kind: FormattedOption['kind'] = 'other';
+  if (msgTags.some((t) => t.includes('PlayCard') || t.includes('InitiatePlayCard'))) {
+    prefixEn = 'Play ';
+    prefixZh = '打出 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('SkillTestCommitCard') || t.includes('CommitCard'))) {
+    prefixEn = 'Commit ';
+    prefixZh = '投入技能牌 ';
+    kind = 'commit';
+  } else if (msgTags.some((t) => t.includes('Move') && !t.includes('Remove'))) {
+    prefixEn = 'Move to ';
+    prefixZh = '移动至 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('Investigate'))) {
+    prefixEn = 'Investigate ';
+    prefixZh = '调查 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('Fight') || t.includes('Attack'))) {
+    prefixEn = 'Fight ';
+    prefixZh = '攻击 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('Evade'))) {
+    prefixEn = 'Evade ';
+    prefixZh = '躲避 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('Engage'))) {
+    prefixEn = 'Engage ';
+    prefixZh = '交战 ';
+    kind = 'action';
+  } else if (msgTags.some((t) => t.includes('Discard'))) {
+    prefixEn = 'Discard / Mulligan ';
+    prefixZh = '弃置/调度 ';
+    kind = 'other';
+  } else if (msgTags.some((t) => t.includes('Damage') || t.includes('Horror'))) {
+    prefixEn = 'Assign damage/horror to ';
+    prefixZh = '分配伤害/恐惧给 ';
+    kind = 'assign_damage_horror';
+  }
+
+  const unwrapTarget = (t: { tag: string; contents?: unknown; label?: string; innerTag?: string }): { tag: string; contents?: unknown; label?: string } => {
+    if (t.tag === 'LabeledTarget') {
+      if (Array.isArray(t.contents) && t.contents.length === 2 && typeof t.contents[0] === 'string') {
+        const inner = t.contents[1] as { tag: string; contents?: unknown };
+        return { tag: inner.tag, contents: inner.contents, label: t.contents[0] };
+      }
+      return { tag: t.innerTag ?? 'Target', contents: t.contents, label: t.label };
+    }
+    if (t.tag === 'ProxyTarget' && Array.isArray(t.contents) && t.contents[0] && typeof t.contents[0] === 'object') {
+      return unwrapTarget(t.contents[0] as { tag: string; contents?: unknown });
+    }
+    return t;
+  };
+
+  const t = unwrapTarget(target);
+  const sufEn = t.label ? ` (${db.translateI18nEn(t.label)})` : '';
+  const sufZh = t.label ? `（${db.translateI18nZh(t.label)}）` : '';
+
+  switch (t.tag) {
+    case 'CardIdTarget': {
+      const id = String(t.contents ?? '');
+      const code = findCardCodeById(game, id);
+      if (code) {
+        const card = db.getCardEn(code);
+        const nameEn = db.getCardNameEn(code);
+        const nameZh = db.getCardNameZh(code);
+        const iconsEn = db.getCardIconsEn(code);
+        const iconsZh = db.getCardIconsZh(code);
+        const costEn = card?.cost !== undefined && card?.cost !== null ? `cost ${card.cost}` : '';
+        const costZh = card?.cost !== undefined && card?.cost !== null ? `${card.cost}费` : '';
+        const metaEn = [costEn, iconsEn].filter(Boolean).join(', ');
+        const metaZh = [costZh, iconsZh].filter(Boolean).join('/');
+        return {
+          labelEn: `${prefixEn}${nameEn}${metaEn ? ` [${metaEn}]` : ''}${sufEn}`,
+          labelZh: `${prefixZh}${nameZh}${metaZh ? `[${metaZh}]` : ''}${sufZh}`,
+          detailEn: db.getCardTextEn(code) || undefined,
+          kind,
+        };
+      }
+      return {
+        labelEn: `${prefixEn}Card(${id.slice(0, 8)})${sufEn}`,
+        labelZh: `${prefixZh}卡牌(${id.slice(0, 8)})${sufZh}`,
+        kind,
+      };
+    }
+    case 'CardCodeTarget': {
+      const code = String(t.contents ?? '');
+      return {
+        labelEn: `${prefixEn}${db.getCardNameEn(code)}${sufEn}`,
+        labelZh: `${prefixZh}${db.getCardNameZh(code)}${sufZh}`,
+        detailEn: db.getCardTextEn(code) || undefined,
+        kind,
+      };
+    }
+    case 'LocationTarget': {
+      const lid = String(t.contents ?? '');
+      const loc = game.locations[lid];
+      if (loc) {
+        const nameEn = db.getCardNameEn(loc.cardCode, loc.label || lid);
+        const nameZh = db.getCardNameZh(loc.cardCode, loc.label || lid);
+        const shroudEn = loc.revealed ? `Shroud ${loc.modifiedShroud ?? loc.printedShroud ?? '?'}` : 'Unrevealed';
+        const shroudZh = loc.revealed ? `隐藏${loc.modifiedShroud ?? loc.printedShroud ?? '?'}` : '未揭示';
+        const clues = tokenCount(loc.tokens, 'Clue');
+        const textEn = loc.revealed ? db.getCardTextEn(loc.cardCode, false) : db.getCardTextEn(loc.cardCode, true);
+        return {
+          labelEn: `${prefixEn}Location: ${nameEn} (${shroudEn}, Clues ${clues})${sufEn}`,
+          labelZh: `${prefixZh}地点：${nameZh}（${shroudZh}, 线索${clues}）${sufZh}`,
+          detailEn: textEn || undefined,
+          kind,
+        };
+      }
+      return {
+        labelEn: `${prefixEn}Location(${lid.slice(0, 8)})${sufEn}`,
+        labelZh: `${prefixZh}地点(${lid.slice(0, 8)})${sufZh}`,
+        kind,
+      };
+    }
+    case 'EnemyTarget': {
+      const eid = String(t.contents ?? '');
+      const e = game.enemies[eid];
+      if (e) {
+        const nameEn = db.getCardNameEn(e.cardCode);
+        const nameZh = db.getCardNameZh(e.cardCode);
+        const hp = e.modifiedHealth ?? e.printedHealth ?? db.getCardEn(e.cardCode)?.health ?? '?';
+        const dmg = tokenCount(e.tokens, 'Damage');
+        return {
+          labelEn: `${prefixEn}Enemy: ${nameEn} (Fight ${e.modifiedFight ?? '?'}, Dmg ${dmg}/${hp}, Evade ${e.modifiedEvade ?? '?'})${sufEn}`,
+          labelZh: `${prefixZh}敌人：${nameZh}（攻${e.modifiedFight ?? '?'}/已伤${dmg}/${hp}/闪${e.modifiedEvade ?? '?'}）${sufZh}`,
+          detailEn: db.getCardTextEn(e.cardCode) || undefined,
+          kind,
+        };
+      }
+      return {
+        labelEn: `${prefixEn}Enemy(${eid.slice(0, 8)})${sufEn}`,
+        labelZh: `${prefixZh}敌人(${eid.slice(0, 8)})${sufZh}`,
+        kind,
+      };
+    }
+    case 'InvestigatorTarget':
+    case 'InvestigatorHandTarget':
+    case 'InvestigatorDiscardTarget': {
+      const iid = String(t.contents ?? '');
+      const inv = game.investigators[iid];
+      const nameEn = inv ? db.getCardNameEn(inv.cardCode, inv.name?.title) : iid;
+      const nameZh = inv ? db.getCardNameZh(inv.cardCode, inv.name?.title) : iid;
+      return {
+        labelEn: `${prefixEn}Investigator: ${nameEn}${sufEn}`,
+        labelZh: `${prefixZh}调查员：${nameZh}${sufZh}`,
+        kind,
+      };
+    }
+    case 'AssetTarget': {
+      const aid = String(t.contents ?? '');
+      const asset = game.assets[aid];
+      if (asset) {
+        return {
+          labelEn: `${prefixEn}Asset: ${db.getCardNameEn(asset.cardCode)}${sufEn}`,
+          labelZh: `${prefixZh}支援：${db.getCardNameZh(asset.cardCode)}${sufZh}`,
+          detailEn: db.getCardTextEn(asset.cardCode) || undefined,
+          kind,
+        };
+      }
+      return {
+        labelEn: `${prefixEn}Asset(${aid.slice(0, 8)})${sufEn}`,
+        labelZh: `${prefixZh}支援(${aid.slice(0, 8)})${sufZh}`,
+        kind,
+      };
+    }
+    case 'TreacheryTarget': {
+      const tid = String(t.contents ?? '');
+      const tr = game.treacheries?.[tid];
+      return {
+        labelEn: `${prefixEn}Treachery: ${tr ? db.getCardNameEn(tr.cardCode) : tid}${sufEn}`,
+        labelZh: `${prefixZh}诡计：${tr ? db.getCardNameZh(tr.cardCode) : tid}${sufZh}`,
+        detailEn: tr ? db.getCardTextEn(tr.cardCode) || undefined : undefined,
+        kind,
+      };
+    }
+    case 'ActTarget': {
+      const aid = String(t.contents ?? '');
+      return {
+        labelEn: `${prefixEn}Act: ${db.getCardNameEn(aid)}${sufEn}`,
+        labelZh: `${prefixZh}场景卡：${db.getCardNameZh(aid)}${sufZh}`,
+        detailEn: db.getCardTextEn(aid) || undefined,
+        kind,
+      };
+    }
+    case 'AgendaTarget': {
+      const aid = String(t.contents ?? '');
+      return {
+        labelEn: `${prefixEn}Agenda: ${db.getCardNameEn(aid)}${sufEn}`,
+        labelZh: `${prefixZh}密谋卡：${db.getCardNameZh(aid)}${sufZh}`,
+        detailEn: db.getCardTextEn(aid) || undefined,
+        kind,
+      };
+    }
+    case 'EncounterDeckTarget':
+      return {
+        labelEn: 'Draw top card of Encounter Deck',
+        labelZh: '抽取遭遇牌库顶牌',
+        kind: 'action',
+      };
+    case 'ChaosTokenTarget': {
+      const obj = t.contents as { face?: string; chaosTokenFace?: string } | undefined;
+      const face = obj?.face ?? obj?.chaosTokenFace ?? 'Unknown';
+      return {
+        labelEn: `Chaos Token: ${TOKEN_FACE_EN[face] ?? face}${sufEn}`,
+        labelZh: `混乱标记：${TOKEN_FACE_ZH[face] ?? face}${sufZh}`,
+        kind,
+      };
+    }
+    default:
+      return {
+        labelEn: `${prefixEn}${t.tag}${typeof t.contents === 'string' ? `(${db.getCardNameEn(t.contents, t.contents)})` : ''}${sufEn}`,
+        labelZh: `${prefixZh}${t.tag}${typeof t.contents === 'string' ? `(${db.getCardNameZh(t.contents, t.contents)})` : ''}${sufZh}`,
+        kind,
+      };
+  }
+}
+
+function formatMessageOption(
+  msg: RawMessage,
+  answerIndex: number,
+  game: RawGame,
+  db: CardDb,
+): FormattedOption | null {
+  if (!msg || typeof msg !== 'object') return null;
+
+  if (msg.tag === 'InvalidLabel' || msg.tag === 'Info') {
+    return null;
+  }
+
+  switch (msg.tag) {
+    case 'SkipTriggersButton':
+      return {
+        answerIndex,
+        labelEn: 'Skip triggers / Pass fast or reaction window',
+        labelZh: '跳过触发窗口 / 不触发任何快速或反应能力',
+        kind: 'pass',
+        rawTag: msg.tag,
+      };
+
+    case 'Done': {
+      const en = db.translateI18nEn(msg.label) || 'Done / Pass';
+      const zh = db.translateI18nZh(msg.label) || '完成 / 跳过';
+      return {
+        answerIndex,
+        labelEn: `Done: ${en}`,
+        labelZh: `完成：${zh}`,
+        kind: 'pass',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'EndTurnButton': {
+      const inv = msg.investigatorId ? game.investigators[msg.investigatorId] : null;
+      const nameEn = inv ? db.getCardNameEn(inv.cardCode) : '';
+      const nameZh = inv ? db.getCardNameZh(inv.cardCode) : '';
+      return {
+        answerIndex,
+        labelEn: `End Turn${nameEn ? ` (${nameEn})` : ''}`,
+        labelZh: `结束回合${nameZh ? `（${nameZh}）` : ''}`,
+        kind: 'end_turn',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'StartSkillTestButton':
+      return {
+        answerIndex,
+        labelEn: 'Stop committing and reveal Chaos Token to resolve skill test',
+        labelZh: '停止投入，立即抽取混乱标记结算技能检定',
+        kind: 'start_test',
+        rawTag: msg.tag,
+      };
+
+    case 'SkillTestApplyResultsButton':
+      return {
+        answerIndex,
+        labelEn: 'Apply Skill Test Results',
+        labelZh: '应用技能检定结果',
+        kind: 'apply_results',
+        rawTag: msg.tag,
+      };
+
+    case 'Label': {
+      const en = db.translateI18nEn(msg.label) || msg.label || 'Confirm';
+      const zh = db.translateI18nZh(msg.label) || en;
+      const isPass =
+        /^(done|skip|pass|continue|do nothing|cancel|no|confirm)/i.test(en) ||
+        /^(完成|跳过|不|取消|结束|继续|什么都不做)/.test(zh) ||
+        Boolean(msg.label?.includes('doneCommitting')) ||
+        Boolean(msg.label?.includes('doNothing'));
+      return {
+        answerIndex,
+        labelEn: en,
+        labelZh: zh,
+        kind: isPass ? 'pass' : 'other',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'TooltipLabel': {
+      const en = db.translateI18nEn(msg.label) || msg.label || 'Choose';
+      const zh = db.translateI18nZh(msg.label) || en;
+      const tipEn = db.translateI18nEn(msg.tooltip);
+      return {
+        answerIndex,
+        labelEn: en,
+        labelZh: zh,
+        detailEn: tipEn || undefined,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'CostLabel':
+      return {
+        answerIndex,
+        labelEn: `Pay cost: ${describeCost(msg.cost, 'en') || JSON.stringify(msg.cost)}`,
+        labelZh: `支付费用：${describeCost(msg.cost, 'zh') || JSON.stringify(msg.cost)}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'SkillLabel':
+      return {
+        answerIndex,
+        labelEn: `Choose skill: ${SKILL_EN[msg.skillType ?? ''] ?? msg.skillType ?? 'Unknown'}`,
+        labelZh: `选择技能：${SKILL_ZH[msg.skillType ?? ''] ?? msg.skillType ?? '未知'}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'SkillLabelWithLabel':
+      return {
+        answerIndex,
+        labelEn: `${db.translateI18nEn(msg.label)} (${SKILL_EN[msg.skillType ?? ''] ?? msg.skillType ?? ''})`,
+        labelZh: `${db.translateI18nZh(msg.label)}（${SKILL_ZH[msg.skillType ?? ''] ?? msg.skillType ?? ''}）`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'CardLabel':
+      return {
+        answerIndex,
+        labelEn: `Choose card: ${db.getCardNameEn(msg.cardCode)}`,
+        labelZh: `选择卡牌：${db.getCardNameZh(msg.cardCode)}`,
+        detailEn: db.getCardTextEn(msg.cardCode) || undefined,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'PortraitLabel': {
+      const inv = msg.investigatorId ? game.investigators[msg.investigatorId] : null;
+      const nameEn = inv ? db.getCardNameEn(inv.cardCode, inv.name?.title) : db.getCardNameEn(msg.investigatorId);
+      const nameZh = inv ? db.getCardNameZh(inv.cardCode, inv.name?.title) : db.getCardNameZh(msg.investigatorId);
+      return {
+        answerIndex,
+        labelEn: `Choose investigator: ${nameEn}`,
+        labelZh: `选择调查员：${nameZh}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'ChaosTokenLabel':
+      return {
+        answerIndex,
+        labelEn: `Choose chaos token: ${TOKEN_FACE_EN[msg.face ?? ''] ?? msg.face ?? 'Unknown'}`,
+        labelZh: `选择混乱标记：${TOKEN_FACE_ZH[msg.face ?? ''] ?? msg.face ?? '未知'}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'FightLabel':
+    case 'FightLabelWithSkill': {
+      const e = msg.enemyId ? game.enemies[msg.enemyId] : null;
+      const nameEn = e ? db.getCardNameEn(e.cardCode) : msg.enemyId ?? 'Enemy';
+      const nameZh = e ? db.getCardNameZh(e.cardCode) : msg.enemyId ?? '敌人';
+      const skillEn = msg.skillType ? ` using ${SKILL_EN[msg.skillType] ?? msg.skillType}` : '';
+      const skillZh = msg.skillType ? `（用${SKILL_ZH[msg.skillType] ?? msg.skillType}）` : '';
+      const remHp = e ? (e.modifiedHealth ?? 0) - tokenCount(e.tokens, 'Damage') : '?';
+      return {
+        answerIndex,
+        labelEn: `Fight ${nameEn}${e ? ` [Fight ${e.modifiedFight ?? '?'}, RemHP ${remHp}]` : ''}${skillEn}`,
+        labelZh: `攻击敌人：${nameZh}${e ? `[攻${e.modifiedFight ?? '?'}/剩血${remHp}]` : ''}${skillZh}`,
+        detailEn: e ? db.getCardTextEn(e.cardCode) || undefined : undefined,
+        kind: 'action',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'EvadeLabel':
+    case 'EvadeLabelWithSkill': {
+      const e = msg.enemyId ? game.enemies[msg.enemyId] : null;
+      const nameEn = e ? db.getCardNameEn(e.cardCode) : msg.enemyId ?? 'Enemy';
+      const nameZh = e ? db.getCardNameZh(e.cardCode) : msg.enemyId ?? '敌人';
+      const skillEn = msg.skillType ? ` using ${SKILL_EN[msg.skillType] ?? msg.skillType}` : '';
+      const skillZh = msg.skillType ? `（用${SKILL_ZH[msg.skillType] ?? msg.skillType}）` : '';
+      return {
+        answerIndex,
+        labelEn: `Evade ${nameEn}${e ? ` [Evade ${e.modifiedEvade ?? '?'}]` : ''}${skillEn}`,
+        labelZh: `躲避敌人：${nameZh}${e ? `[闪${e.modifiedEvade ?? '?'}]` : ''}${skillZh}`,
+        detailEn: e ? db.getCardTextEn(e.cardCode) || undefined : undefined,
+        kind: 'action',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'EngageLabel': {
+      const e = msg.enemyId ? game.enemies[msg.enemyId] : null;
+      const nameEn = e ? db.getCardNameEn(e.cardCode) : msg.enemyId ?? 'Enemy';
+      const nameZh = e ? db.getCardNameZh(e.cardCode) : msg.enemyId ?? '敌人';
+      return {
+        answerIndex,
+        labelEn: `Engage ${nameEn}`,
+        labelZh: `与敌人交战：${nameZh}`,
+        detailEn: e ? db.getCardTextEn(e.cardCode) || undefined : undefined,
+        kind: 'action',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'ComponentLabel':
+    case 'AuxiliaryComponentLabel': {
+      const comp = msg.component;
+      if (!comp) return { answerIndex, labelEn: 'Select component', labelZh: '选择组件', kind: 'other', rawTag: msg.tag };
+      if (comp.tag === 'InvestigatorDeckComponent') {
+        return {
+          answerIndex,
+          labelEn: 'Action: Draw 1 card from deck',
+          labelZh: '消耗1行动：从牌库抽1张牌',
+          kind: 'action',
+          rawTag: msg.tag,
+        };
+      }
+      if (comp.tag === 'InvestigatorComponent') {
+        const inv = comp.investigatorId ? game.investigators[comp.investigatorId] : null;
+        const nameEn = inv ? db.getCardNameEn(inv.cardCode) : 'Investigator';
+        const nameZh = inv ? db.getCardNameZh(inv.cardCode) : '调查员';
+        const tt = comp.tokenType ?? '';
+        if (tt === 'ResourceToken') {
+          return {
+            answerIndex,
+            labelEn: `Action: Gain 1 resource (${nameEn})`,
+            labelZh: `消耗1行动：${nameZh}获取1点资源`,
+            kind: 'action',
+            rawTag: msg.tag,
+          };
+        }
+        const isDmgHor = tt === 'DamageToken' || tt === 'HorrorToken';
+        return {
+          answerIndex,
+          labelEn: `${TOKEN_TYPE_EN[tt] ?? tt} -> ${nameEn}`,
+          labelZh: `${TOKEN_TYPE_ZH[tt] ?? tt} -> ${nameZh}`,
+          kind: isDmgHor ? 'assign_damage_horror' : 'other',
+          rawTag: msg.tag,
+        };
+      }
+      if (comp.tag === 'AssetComponent') {
+        const asset = comp.assetId ? game.assets[comp.assetId] : null;
+        const nameEn = asset ? db.getCardNameEn(asset.cardCode) : 'Asset';
+        const nameZh = asset ? db.getCardNameZh(asset.cardCode) : '支援';
+        const tt = comp.tokenType ?? '';
+        const isDmgHor = tt === 'DamageToken' || tt === 'HorrorToken';
+        const hp = asset?.modifiedHealth ?? asset?.health;
+        const san = asset?.modifiedSanity ?? asset?.sanity;
+        const remHp = hp != null ? hp - tokenCount(asset?.tokens, 'Damage') : null;
+        const remSan = san != null ? san - tokenCount(asset?.tokens, 'Horror') : null;
+        const soakEn = remHp !== null || remSan !== null ? ` (rem HP ${remHp ?? '-'}/San ${remSan ?? '-'})` : '';
+        const soakZh = remHp !== null || remSan !== null ? `（剩余血${remHp ?? '-'}/智${remSan ?? '-'}）` : '';
+        return {
+          answerIndex,
+          labelEn: `${TOKEN_TYPE_EN[tt] ?? tt} -> Asset: ${nameEn}${soakEn}`,
+          labelZh: `${TOKEN_TYPE_ZH[tt] ?? tt} -> 支援：${nameZh}${soakZh}`,
+          detailEn: asset ? db.getCardTextEn(asset.cardCode) || undefined : undefined,
+          kind: isDmgHor ? 'assign_damage_horror' : 'other',
+          rawTag: msg.tag,
+        };
+      }
+      return {
+        answerIndex,
+        labelEn: `Component: ${comp.tag}`,
+        labelZh: `组件：${comp.tag}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'AbilityLabel': {
+      const ab = msg.ability;
+      const srcInfo = ab?.cardCode
+        ? {
+            code: ab.cardCode,
+            nameEn: db.getCardNameEn(ab.cardCode),
+            nameZh: db.getCardNameZh(ab.cardCode),
+            textEn: db.getCardTextEn(ab.cardCode),
+          }
+        : resolveSourceCard(ab?.source, game, db);
+      const abTypeTag = ab?.type?.tag ?? 'Ability';
+      const isFastOrReaction = abTypeTag.includes('Fast') || abTypeTag.includes('Reaction');
+      const actionsEn = extractAbilityActions(ab?.type?.actions, 'en');
+      const actionsZh = extractAbilityActions(ab?.type?.actions, 'zh');
+      const costEn = describeCost(ab?.type?.cost, 'en');
+      const costZh = describeCost(ab?.type?.cost, 'zh');
+      const tipEn = ab?.tooltip ? db.translateI18nEn(ab.tooltip) : '';
+      const tipZh = ab?.tooltip ? db.translateI18nZh(ab.tooltip) : '';
+      const prefixEn = abTypeTag.includes('Fast')
+        ? '[Fast]'
+        : abTypeTag.includes('Reaction')
+          ? '[Reaction]'
+          : abTypeTag.includes('Forced')
+            ? '[Forced]'
+            : abTypeTag.includes('Objective')
+              ? '[Objective]'
+              : actionsEn.length
+                ? `[${actionsEn.join('/')}]`
+                : '[Ability]';
+      const prefixZh = abTypeTag.includes('Fast')
+        ? '[快速]'
+        : abTypeTag.includes('Reaction')
+          ? '[反应]'
+          : abTypeTag.includes('Forced')
+            ? '[强制]'
+            : abTypeTag.includes('Objective')
+              ? '[目标]'
+              : actionsZh.length
+                ? `[${actionsZh.join('/')}]`
+                : '[能力]';
+      const cardEn = srcInfo?.nameEn ?? 'Ability';
+      const cardZh = srcInfo?.nameZh ?? '能力';
+      return {
+        answerIndex,
+        labelEn: `${prefixEn} ${cardEn}${costEn ? ` (${costEn})` : ''}${tipEn ? `: ${tipEn}` : ''}`,
+        labelZh: `${prefixZh} ${cardZh}${costZh ? `(${costZh})` : ''}${tipZh ? `：${tipZh}` : ''}`,
+        detailEn: srcInfo?.textEn || undefined,
+        kind: isFastOrReaction ? 'fast_or_reaction' : 'action',
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'TargetLabel': {
+      const desc = describeTarget(msg.target, game, db, msg.messages);
+      return {
+        answerIndex,
+        labelEn: desc.labelEn,
+        labelZh: desc.labelZh,
+        detailEn: desc.detailEn,
+        kind: desc.kind,
+        rawTag: msg.tag,
+      };
+    }
+
+    case 'EffectActionButton':
+      return {
+        answerIndex,
+        labelEn: `Effect Action: ${db.translateI18nEn(msg.tooltip) || msg.tooltip || 'Trigger effect'}`,
+        labelZh: `效果行动：${db.translateI18nZh(msg.tooltip) || msg.tooltip || '触发效果'}`,
+        kind: 'action',
+        rawTag: msg.tag,
+      };
+
+    case 'ConnectionLabel':
+      return {
+        answerIndex,
+        labelEn: `Connection: ${db.getCardNameEn(msg.connection, msg.connection)}`,
+        labelZh: `连接：${db.getCardNameZh(msg.connection, msg.connection)}`,
+        kind: 'action',
+        rawTag: msg.tag,
+      };
+
+    case 'GridLabel':
+      return {
+        answerIndex,
+        labelEn: `Grid: ${msg.gridLabel ?? ''}`,
+        labelZh: `网格位置：${msg.gridLabel ?? ''}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'ScenarioLabel':
+      return {
+        answerIndex,
+        labelEn: `Scenario option: ${db.translateI18nEn(msg.label) || msg.label || ''}`,
+        labelZh: `剧本选项：${db.translateI18nZh(msg.label) || msg.label || ''}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'KeyLabel':
+      return {
+        answerIndex,
+        labelEn: `Choose key: ${JSON.stringify(msg.key)}`,
+        labelZh: `选择钥匙：${JSON.stringify(msg.key)}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'ChaosTokenGroupChoice':
+      return {
+        answerIndex,
+        labelEn: 'Choose this chaos token group',
+        labelZh: '选择此组混乱标记结算',
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+
+    case 'CardPile': {
+      const namesEn = (msg.pile ?? [])
+        .map((p) => {
+          const code = findCardCodeById(game, p.cardId);
+          return code ? db.getCardNameEn(code) : p.cardId.slice(0, 6);
+        })
+        .join(', ');
+      const namesZh = (msg.pile ?? [])
+        .map((p) => {
+          const code = findCardCodeById(game, p.cardId);
+          return code ? db.getCardNameZh(code) : p.cardId.slice(0, 6);
+        })
+        .join('、');
+      return {
+        answerIndex,
+        labelEn: `Choose card pile: ${namesEn || 'Empty'}`,
+        labelZh: `选择牌堆：${namesZh || '空牌堆'}`,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+    }
+
+    default: {
+      const en = msg.label ? db.translateI18nEn(msg.label) : `Option(${msg.tag})`;
+      const zh = msg.label ? db.translateI18nZh(msg.label) : `选项(${msg.tag})`;
+      return {
+        answerIndex,
+        labelEn: en,
+        labelZh: zh,
+        kind: 'other',
+        rawTag: msg.tag,
+      };
+    }
+  }
+}
+
+function classifyQuestionCategory(
+  innerTag: string,
+  options: FormattedOption[],
+  promptEn: string,
+  game: RawGame,
+): QuestionCategory {
+  if (innerTag === 'Read') return 'story_read';
+  if (innerTag === 'PlayerWindowChooseOne') {
+    const hasEndTurn = options.some((o) => o.kind === 'end_turn');
+    if (hasEndTurn) return 'action_turn';
+    if (game.skillTest && options.some((o) => o.kind === 'start_test' || o.kind === 'commit')) {
+      return 'skill_commit';
+    }
+    return 'fast_window';
+  }
+  if (innerTag === 'WindowChooseOne') return 'reaction_window';
+  if (options.some((o) => o.kind === 'assign_damage_horror')) return 'damage_horror';
+  if (options.some((o) => o.kind === 'start_test' || o.kind === 'commit')) return 'skill_commit';
+  if (options.some((o) => o.kind === 'end_turn')) return 'action_turn';
+  if (
+    /mulligan|opening hand|replace.*cards|discard.*hand/i.test(promptEn) ||
+    options.some((o) => /mulligan/i.test(o.labelEn))
+  ) {
+    return 'mulligan';
+  }
+  if (game.phase === 'MythosPhase' || game.activeCard) return 'encounter_choice';
+  return 'general';
+}
+
+export function formatQuestion(
+  question: RawQuestion,
+  game: RawGame,
+  aiPlayerId: string,
+  db: CardDb,
+): FormattedQuestion {
+  const promptEnParts: string[] = [];
+  const promptZhParts: string[] = [];
+  let sourceCardEn: string | null = null;
+  let curr: RawQuestion = question;
+
+  for (let depth = 0; depth < 8; depth++) {
+    if (curr.tag === 'QuestionLabel' && curr.question) {
+      if (curr.label) {
+        promptEnParts.push(db.translateI18nEn(curr.label));
+        promptZhParts.push(db.translateI18nZh(curr.label));
+      }
+      const cards = curr.labelCards ?? curr.cards ?? (curr.card ? [curr.card] : []);
+      if (cards.length > 0) {
+        const desc = cards
+          .map((c) => `${db.getCardNameEn(c)}${db.getCardTextEn(c) ? ` (${db.getCardTextEn(c)})` : ''}`)
+          .join('; ');
+        sourceCardEn = sourceCardEn ? `${sourceCardEn}; ${desc}` : desc;
+      }
+      curr = curr.question;
+      continue;
+    }
+    if (curr.tag === 'QuestionWithSource' && curr.question) {
+      if (curr.tooltip) {
+        promptEnParts.push(db.translateI18nEn(curr.tooltip));
+        promptZhParts.push(db.translateI18nZh(curr.tooltip));
+      }
+      const src = resolveSourceCard(curr.source, game, db);
+      if (src) {
+        const desc = `${src.nameEn}${src.textEn ? ` (${src.textEn})` : ''}`;
+        sourceCardEn = sourceCardEn ? `${sourceCardEn}; ${desc}` : desc;
+      }
+      curr = curr.question;
+      continue;
+    }
+    if (curr.tag === 'PayCostQuestion' && curr.question) {
+      const cEn = describeCost(curr.cost, 'en');
+      const cZh = describeCost(curr.cost, 'zh');
+      if (cEn) promptEnParts.push(`Pay cost: ${cEn}`);
+      if (cZh) promptZhParts.push(`支付费用：${cZh}`);
+      curr = curr.question;
+      continue;
+    }
+    break;
+  }
+
+  const questionVersion = game.scenarioSteps;
+  const makeIndexAnswer = (choice: number): AnswerPayload => ({
+    tag: 'Answer',
+    contents: { choice, playerId: aiPlayerId, questionVersion },
+  });
+
+  if (curr.tag === 'ChooseDeck' || curr.tag === 'ChooseJoinDeck') {
+    return {
+      kind: 'deck',
+      rawTag: curr.tag,
+      category: 'deck',
+      promptEn: promptEnParts.join(' — ') || 'Choose AI investigator deck',
+      promptZh: promptZhParts.join(' — ') || '请选择 AI 队友的调查员牌组',
+      usedInvestigators: curr.usedInvestigators ?? [],
+      buildAnswer: (deckList) => ({
+        tag: 'DeckListAnswer',
+        deckList,
+        playerId: aiPlayerId,
+      }),
+    };
+  }
+
+  if (curr.tag === 'ChooseAmounts') {
+    const slots: AmountSlotInfo[] = (curr.amountChoices ?? []).map((c: RawAmountChoice) => ({
+      choiceId: c.choiceId,
+      labelEn: db.translateI18nEn(c.label) || c.label,
+      labelZh: db.translateI18nZh(c.label) || c.label,
+      minBound: c.minBound,
+      maxBound: c.maxBound,
+    }));
+    const target = curr.amountTargetValue ?? null;
+    const lblEn = curr.label ? db.translateI18nEn(curr.label) : 'Allocate amounts';
+    const lblZh = curr.label ? db.translateI18nZh(curr.label) : '分配数量';
+    return {
+      kind: 'amounts',
+      rawTag: 'ChooseAmounts',
+      category: 'amounts',
+      promptEn: [...promptEnParts, lblEn].filter(Boolean).join(' — '),
+      promptZh: [...promptZhParts, lblZh].filter(Boolean).join(' — '),
+      target,
+      targetDescEn: describeAmountTargetEn(target),
+      targetDescZh: describeAmountTarget(target),
+      slots,
+      buildAnswer: (amounts) => ({
+        tag: 'AmountsAnswer',
+        contents: { amounts, questionVersion, playerId: aiPlayerId },
+      }),
+    };
+  }
+
+  if (curr.tag === 'ChoosePaymentAmounts') {
+    const slots: AmountSlotInfo[] = (curr.paymentAmountChoices ?? []).map(
+      (c: RawPaymentAmountChoice) => ({
+        choiceId: c.choiceId,
+        labelEn: db.translateI18nEn(c.title) || c.title,
+        labelZh: db.translateI18nZh(c.title) || c.title,
+        minBound: c.minBound,
+        maxBound: c.maxBound,
+      }),
+    );
+    const target = curr.paymentAmountTargetValue ?? null;
+    const lblEn = curr.label ? db.translateI18nEn(curr.label) : 'Allocate payment amounts';
+    const lblZh = curr.label ? db.translateI18nZh(curr.label) : '支付数量分配';
+    return {
+      kind: 'payment_amounts',
+      rawTag: 'ChoosePaymentAmounts',
+      category: 'payment_amounts',
+      promptEn: [...promptEnParts, lblEn].filter(Boolean).join(' — '),
+      promptZh: [...promptZhParts, lblZh].filter(Boolean).join(' — '),
+      target,
+      targetDescEn: describeAmountTargetEn(target),
+      targetDescZh: describeAmountTarget(target),
+      slots,
+      buildAnswer: (amounts) => ({
+        tag: 'PaymentAmountsAnswer',
+        contents: { amounts, questionVersion, playerId: aiPlayerId },
+      }),
+    };
+  }
+
+  if (
+    curr.tag === 'ChooseOne' ||
+    curr.tag === 'PlayerWindowChooseOne' ||
+    curr.tag === 'WindowChooseOne' ||
+    curr.tag === 'ChooseN' ||
+    curr.tag === 'ChooseUpToN' ||
+    curr.tag === 'ChooseSome' ||
+    curr.tag === 'ChooseSome1' ||
+    curr.tag === 'ChooseOneAtATime' ||
+    curr.tag === 'PickSupplies'
+  ) {
+    const rawChoices = curr.choices ?? [];
+    const options = rawChoices
+      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .filter((o): o is FormattedOption => o !== null);
+    if (curr.tag === 'ChooseN' && curr.amount) {
+      promptEnParts.push(`Choose ${curr.amount} (one at a time)`);
+      promptZhParts.push(`需选择 ${curr.amount} 项（逐项确认）`);
+    } else if (curr.tag === 'ChooseUpToN' && curr.amount) {
+      promptEnParts.push(`Choose up to ${curr.amount}`);
+      promptZhParts.push(`最多选择 ${curr.amount} 项`);
+    } else if (curr.tag === 'ChooseOneAtATime') {
+      promptEnParts.push('Resolve one at a time');
+      promptZhParts.push('按顺序逐项结算');
+    } else if (curr.tag === 'PickSupplies') {
+      promptEnParts.push(`Pick expedition supplies (points remaining: ${curr.pointsRemaining ?? '?'})`);
+      promptZhParts.push(`选择远征补给（剩余点数：${curr.pointsRemaining ?? '?'}）`);
+    }
+    const promptEn = promptEnParts.join(' — ') || (curr.tag === 'PlayerWindowChooseOne' ? 'Player Action / Fast Window' : 'Choose an option');
+    const promptZh = promptZhParts.join(' — ') || (curr.tag === 'PlayerWindowChooseOne' ? '玩家行动/快速窗口' : '请做出选择');
+    return {
+      kind: 'choice',
+      rawTag: curr.tag,
+      category: classifyQuestionCategory(curr.tag, options, promptEn, game),
+      promptEn,
+      promptZh,
+      sourceCardEn,
+      options,
+      isPlayerWindow: curr.tag === 'PlayerWindowChooseOne',
+      isWindow: curr.tag === 'WindowChooseOne',
+      selectCount: curr.amount ?? null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'ChooseOneAtATimeWithAuto') {
+    const autoEn = db.translateI18nEn(curr.label) || 'Resolve all remaining automatically';
+    const autoZh = db.translateI18nZh(curr.label) || '自动按顺序处理全部';
+    const rawChoices = curr.choices ?? [];
+    const options: FormattedOption[] = [
+      {
+        answerIndex: 0,
+        labelEn: `[Auto All] ${autoEn}`,
+        labelZh: `[自动全部] ${autoZh}`,
+        kind: 'auto_all',
+        rawTag: 'AutoAll',
+      },
+      ...rawChoices
+        .map((m, idx) => formatMessageOption(m, idx + 1, game, db))
+        .filter((o): o is FormattedOption => o !== null),
+    ];
+    return {
+      kind: 'choice',
+      rawTag: curr.tag,
+      category: 'general',
+      promptEn: [...promptEnParts, 'Resolve one at a time (or 0 for auto-all)'].join(' — '),
+      promptZh: [...promptZhParts, '逐项结算（或选择0自动全部处理）'].join(' — '),
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'ChooseOneFromEach') {
+    const rawGroups = Array.isArray(curr.choices)
+      ? curr.choices.every((x) => Array.isArray(x))
+        ? (curr.choices as unknown as RawMessage[][]).flat()
+        : (curr.choices as RawMessage[])
+      : [];
+    const options = rawGroups
+      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .filter((o): o is FormattedOption => o !== null);
+    return {
+      kind: 'choice',
+      rawTag: curr.tag,
+      category: 'general',
+      promptEn: [...promptEnParts, 'Choose one from each group'].join(' — '),
+      promptZh: [...promptZhParts, '从每组中各选一项'].join(' — '),
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'Read') {
+    const rc = curr.readChoices;
+    let rawChoices: RawMessage[] = [];
+    if (rc) {
+      if (rc.tag === 'BasicReadChoices' || rc.tag === 'LeadInvestigatorMustDecide') {
+        rawChoices = Array.isArray(rc.contents) ? (rc.contents as RawMessage[]) : [];
+      } else if (
+        (rc.tag === 'BasicReadChoicesN' || rc.tag === 'BasicReadChoicesUpToN') &&
+        Array.isArray(rc.contents) &&
+        Array.isArray(rc.contents[1])
+      ) {
+        rawChoices = rc.contents[1] as RawMessage[];
+      }
+    }
+    const storyEn = extractFlavorText(curr.flavorText, db, 'en');
+    const storyZh = extractFlavorText(curr.flavorText, db, 'zh');
+    const options = rawChoices
+      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .filter((o): o is FormattedOption => o !== null);
+    return {
+      kind: 'choice',
+      rawTag: 'Read',
+      category: 'story_read',
+      promptEn: [...promptEnParts, storyEn ? `Story: ${storyEn}` : 'Story passage'].filter(Boolean).join(' — '),
+      promptZh: [...promptZhParts, storyZh ? `剧本故事：${storyZh}` : '剧本故事段落'].filter(Boolean).join(' — '),
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'DropDown') {
+    const rawOpts = curr.options ?? [];
+    const options: FormattedOption[] = rawOpts.map((item, idx) => {
+      const text = Array.isArray(item) ? String(item[0]) : String(item);
+      return {
+        answerIndex: idx,
+        labelEn: db.translateI18nEn(text) || cleanCardText(text, 'en'),
+        labelZh: db.translateI18nZh(text) || cleanCardText(text, 'zh'),
+        kind: 'other',
+        rawTag: 'DropDownOption',
+      };
+    });
+    return {
+      kind: 'choice',
+      rawTag: 'DropDown',
+      category: 'general',
+      promptEn: promptEnParts.join(' — ') || 'Select from dropdown',
+      promptZh: promptZhParts.join(' — ') || '下拉选择一项',
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'ChooseFromCollection') {
+    const codes = curr.cardCodes ?? [];
+    const options: FormattedOption[] = codes.map((code, idx) => ({
+      answerIndex: idx,
+      labelEn: `Choose card: ${db.getCardNameEn(code)}`,
+      labelZh: `选择卡牌：${db.getCardNameZh(code)}`,
+      detailEn: db.getCardTextEn(code) || undefined,
+      kind: 'other',
+      rawTag: 'CardCode',
+    }));
+    return {
+      kind: 'choice',
+      rawTag: 'ChooseFromCollection',
+      category: 'general',
+      promptEn: promptEnParts.join(' — ') || 'Choose a card from collection',
+      promptZh: promptZhParts.join(' — ') || '从卡牌收藏中选择一张',
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  if (curr.tag === 'ChooseOneWizard') {
+    const wChoices = curr.wizardChoices ?? [];
+    const options: FormattedOption[] = wChoices.map((wc, idx) => ({
+      answerIndex: idx,
+      labelEn: db.translateI18nEn(wc.label) || wc.label,
+      labelZh: db.translateI18nZh(wc.label) || wc.label,
+      detailEn: extractFlavorText(wc.flavorText, db, 'en') || undefined,
+      kind: 'other',
+      rawTag: 'WizardChoice',
+    }));
+    return {
+      kind: 'choice',
+      rawTag: 'ChooseOneWizard',
+      category: 'story_read',
+      promptEn: promptEnParts.join(' — ') || 'Scenario branch choice',
+      promptZh: promptZhParts.join(' — ') || '剧本分支选择',
+      sourceCardEn,
+      options,
+      isPlayerWindow: false,
+      isWindow: false,
+      selectCount: null,
+      buildAnswer: makeIndexAnswer,
+    };
+  }
+
+  return {
+    kind: 'unsupported',
+    rawTag: curr.tag,
+    category: 'unsupported',
+    promptEn: promptEnParts.join(' — ') || `Unsupported UI prompt: ${curr.tag}`,
+    promptZh: promptZhParts.join(' — ') || `特殊界面交互：${curr.tag}`,
+    reasonZh: `当前遇到特殊交互界面（${curr.tag}），为避免误操作或卡死，AI 已自动暂停自动操作，请玩家查看或切换手动处理后再恢复。`,
+  };
+}

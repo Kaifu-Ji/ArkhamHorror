@@ -166,6 +166,12 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
         ws: false
+      },
+      "^/ai-api": {
+        target: "http://127.0.0.1:3100",
+        changeOrigin: true,
+        secure: false,
+        ws: false
       }
     }
   }

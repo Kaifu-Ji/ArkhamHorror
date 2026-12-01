@@ -1,0 +1,237 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadConfig } from '../src/config.js';
+import { TacticalMemoryStore } from '../src/memory/tacticalMemory.js';
+import { DecisionLogger } from '../src/memory/decisionLogger.js';
+import { DecisionRouter } from '../src/brain/decisionRouter.js';
+import type { SystemOneClient, SystemOneResult } from '../src/brain/systemOneClient.js';
+import type { System2Client, System2Response } from '../src/brain/systemTwoClient.js';
+import type { SerializedGameState } from '../src/translator/stateSerializer.js';
+import type { FormattedChoiceQuestion } from '../src/translator/choiceFormatter.js';
+
+function makeTempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'arkham-ai-router-'));
+}
+
+function mockState(overrides: Partial<SerializedGameState> = {}): SerializedGameState {
+  return {
+    summaryEn: 'Scenario: The Gathering | Study (书房)',
+    compactStateForL1: 'Scenario: The Gathering | AI: Roland at Study',
+    glossaryLines: ['Study = 书房', 'Flashlight = 手电筒'],
+    detectedKeywords: [],
+    scenarioNameEn: 'The Gathering',
+    scenarioNameZh: '聚集地',
+    aiInvestigatorId: '01001',
+    aiInvestigatorCode: '01001',
+    aiInvestigatorNameEn: 'Roland Banks',
+    aiInvestigatorNameZh: '罗兰·班克斯',
+    partnerInvestigatorCode: '01002',
+    partnerInvestigatorNameEn: 'Daisy Walker',
+    partnerInvestigatorNameZh: '黛西·沃克',
+    phaseEn: 'InvestigationPhase',
+    phaseZh: '调查阶段',
+    isSkillTestActive: false,
+    skillTestWinRate: null,
+    isCrisis: false,
+    crisisReasons: [],
+    isStartOfAiTurn: false,
+    roundHint: 1,
+    ...overrides,
+  };
+}
+
+function makeChoiceQuestion(
+  overrides: Partial<FormattedChoiceQuestion> = {},
+): FormattedChoiceQuestion {
+  return {
+    kind: 'choice',
+    rawTag: 'ChooseOne',
+    category: 'fast_window',
+    promptEn: 'Fast player window',
+    promptZh: '快速窗口',
+    sourceCardEn: null,
+    isPlayerWindow: true,
+    isWindow: false,
+    selectCount: null,
+    options: [
+      { answerIndex: 0, labelEn: 'Skip triggers', labelZh: '跳过触发', kind: 'pass', rawTag: 'SkipTriggersButton' },
+      { answerIndex: 1, labelEn: '[Fast] Trigger asset', labelZh: '触发支援', kind: 'fast_or_reaction', rawTag: 'AbilityLabel' },
+    ],
+    buildAnswer: (choice) => ({
+      tag: 'Answer',
+      contents: { choice, playerId: 'p2', questionVersion: 10 },
+    }),
+    ...overrides,
+  };
+}
+
+test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows without calling L1/L2', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    const mem = new TacticalMemoryStore(dir);
+    mem.setDeckPlaybook('g1', '罗兰打怪，黛西拿线索');
+    const logger = new DecisionLogger(dir);
+
+    let s1Calls = 0;
+    let s2Calls = 0;
+    const mockS1 = {
+      isEnabled: true,
+      deploymentName: 'mock-s1',
+      evaluateChoice: async () => {
+        s1Calls++;
+        throw new Error('should not call s1');
+      },
+    } as unknown as SystemOneClient;
+    const mockS2: System2Client = {
+      provider: 'azure-foundry',
+      modelName: 'mock-s2',
+      isConfigured: true,
+      complete: async () => {
+        s2Calls++;
+        throw new Error('should not call s2');
+      },
+    };
+
+    const router = new DecisionRouter(cfg, mockS1, mockS2, mem, logger);
+    const q = makeChoiceQuestion({
+      options: [
+        { answerIndex: 0, labelEn: 'Skip triggers', labelZh: '跳过触发', kind: 'pass', rawTag: 'SkipTriggersButton' },
+      ],
+    });
+    const out = await router.decide('g1', 10, mockState(), q, true);
+    assert.equal(out.tier, 'L0');
+    assert.equal(s1Calls, 0);
+    assert.equal(s2Calls, 0);
+    assert.deepEqual(out.answerPayload, {
+      tag: 'Answer',
+      contents: { choice: 0, playerId: 'p2', questionVersion: 10 },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 to L2', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    cfg.system1.confidenceThreshold = 0.72;
+    cfg.system1.escalateNoulThreshold = 0.65;
+    const mem = new TacticalMemoryStore(dir);
+    mem.setDeckPlaybook('g1', '罗兰打怪，黛西拿线索');
+    const logger = new DecisionLogger(dir);
+
+    let nextS1: SystemOneResult = {
+      chosenAnswerIndex: 0,
+      chosenOptionKey: 'opt_0',
+      confidence: 0.94,
+      topProbability: 0.95,
+      probabilities: { opt_0: 0.95, opt_1: 0.05 },
+      riskScore: 0.6,
+      escalateProbability: 0.12,
+      latencyMs: 210,
+      usage: { inputTokens: 150, outputTokens: 3 },
+      model: 'microsoft-decision-1.1',
+    };
+
+    let s2Calls = 0;
+    const mockS1 = {
+      isEnabled: true,
+      deploymentName: 'arkham-decision-1-1',
+      evaluateChoice: async () => nextS1,
+    } as unknown as SystemOneClient;
+
+    const mockS2: System2Client = {
+      provider: 'azure-foundry',
+      modelName: 'arkham-gpt-6-1-terra',
+      isConfigured: true,
+      complete: async (): Promise<System2Response> => {
+        s2Calls++;
+        return {
+          text: JSON.stringify({
+            choice_index: 1,
+            reasoning_zh: '经深度评估，在书房触发支援收益更高。',
+            turn_plan_zh: '1. 触发支援 2. 调查书房 3. 移动走廊',
+            chat_callout_zh: '',
+          }),
+          latencyMs: 900,
+          usage: { inputTokens: 600, outputTokens: 60 },
+          model: 'arkham-gpt-6-1-terra',
+          provider: 'azure-foundry',
+        };
+      },
+    };
+
+    const router = new DecisionRouter(cfg, mockS1, mockS2, mem, logger);
+    const q = makeChoiceQuestion();
+
+    // 1. High confidence -> stays on L1
+    const r1 = await router.decide('g1', 10, mockState(), q, true);
+    assert.equal(r1.tier, 'L1');
+    assert.equal(s2Calls, 0);
+    assert.equal(r1.escalationReason, null);
+
+    // 2. Low confidence -> automatically escalates to L2!
+    nextS1 = { ...nextS1, confidence: 0.51, topProbability: 0.55 };
+    const r2 = await router.decide('g1', 11, mockState(), q, true);
+    assert.equal(r2.tier, 'L2');
+    assert.equal(s2Calls, 1);
+    assert.match(r2.escalationReason ?? '', /l1_low_confidence/);
+    assert.deepEqual(r2.answerPayload, {
+      tag: 'Answer',
+      contents: { choice: 1, playerId: 'p2', questionVersion: 10 },
+    });
+
+    // Verify stats recorded accurately
+    const stats = logger.getStats('g1');
+    assert.equal(stats.totalDecisions, 2);
+    assert.equal(stats.byTier.L1, 1);
+    assert.equal(stats.byTier.L2, 1);
+    assert.equal(stats.escalations, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DecisionRouter Chinese tactical chat updates persistent TacticalMemory with user directive', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    const mem = new TacticalMemoryStore(dir);
+    const logger = new DecisionLogger(dir);
+
+    const mockS1 = { isEnabled: false, deploymentName: '' } as unknown as SystemOneClient;
+    const mockS2: System2Client = {
+      provider: 'azure-foundry',
+      modelName: 'arkham-gpt-6-1-terra',
+      isConfigured: true,
+      complete: async (): Promise<System2Response> => ({
+        text: JSON.stringify({
+          reply_zh: '没问题！这轮我先帮你闪避食尸鬼随从，你放心去拿书房的线索。',
+          agreement_zh: '本轮由AI负责闪避食尸鬼随从，人类队友专心拿书房线索',
+          updated_turn_plan_zh: '1. 闪避食尸鬼随从 2. 留步保护队友',
+          in_game_callout_zh: '收到，我来拖住食尸鬼随从，你拿书房线索！',
+        }),
+        latencyMs: 800,
+        usage: { inputTokens: 400, outputTokens: 80 },
+        model: 'arkham-gpt-6-1-terra',
+        provider: 'azure-foundry',
+      }),
+    };
+
+    const router = new DecisionRouter(cfg, mockS1, mockS2, mem, logger);
+    const chatRes = await router.handleUserChat('g-chat', '别管这只怪，帮我闪避，我去拿书房线索', mockState());
+    assert.match(chatRes.replyZh, /书房/);
+    assert.equal(chatRes.agreementAdded, '本轮由AI负责闪避食尸鬼随从，人类队友专心拿书房线索');
+
+    const promptMem = mem.formatForPrompt('g-chat', false);
+    assert.match(promptMem, /本轮由AI负责闪避食尸鬼随从/);
+    assert.match(promptMem, /1\. 闪避食尸鬼随从/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

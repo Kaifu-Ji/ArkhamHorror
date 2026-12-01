@@ -1,0 +1,649 @@
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import type { AppConfig } from '../config.js';
+import type { AnswerPayload, RawGame, RawQuestion } from '../types/arkham.js';
+import type {
+  BrainTier,
+  PendingSuggestion,
+  PlayMode,
+  SessionActivity,
+  SessionStatusSnapshot,
+} from '../types/ai.js';
+import { CardDb } from '../data/cardDb.js';
+import { getPresetDeck, recommendPartnerDeck } from '../data/presetDecks.js';
+import { serializeGameState, type SerializedGameState } from '../translator/stateSerializer.js';
+import { formatQuestion, type FormattedQuestion } from '../translator/choiceFormatter.js';
+import { DecisionRouter } from '../brain/decisionRouter.js';
+import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
+import { DecisionLogger } from '../memory/decisionLogger.js';
+import { ArkhamApiClient } from './arkhamApi.js';
+
+export type StatusListener = (snapshot: SessionStatusSnapshot) => void;
+
+export class AiGameSession {
+  private ws: WebSocket | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private closed = false;
+
+  private connected = false;
+  private joined = false;
+  private playerId: string | null = null;
+  private latestGame: RawGame | null = null;
+  private latestState: SerializedGameState | null = null;
+  private lastScenarioSteps = -1;
+
+  private presetDeckId: string;
+  private mode: PlayMode;
+  private activity: SessionActivity = 'idle';
+  private lastActionLabel: string | null = null;
+  private lastError: string | null = null;
+  private unsupportedNotice: string | null = null;
+  private pendingSuggestion: PendingSuggestion | null = null;
+  private pendingFormattedQuestion: FormattedQuestion | null = null;
+
+  private handlingQuestionKey: string | null = null;
+  private lastSubmittedQuestionKey: string | null = null;
+  private notifiedWaitingForPartnerDeck = false;
+
+  constructor(
+    readonly gameId: string,
+    private readonly config: AppConfig,
+    private readonly api: ArkhamApiClient,
+    private readonly db: CardDb,
+    private readonly router: DecisionRouter,
+    private readonly memoryStore: TacticalMemoryStore,
+    private readonly decisionLogger: DecisionLogger,
+    private readonly onStatusChange: StatusListener,
+    options?: { presetDeckId?: string; mode?: PlayMode },
+  ) {
+    this.presetDeckId = options?.presetDeckId || 'auto';
+    this.mode = options?.mode || 'auto';
+  }
+
+  async start(): Promise<SessionStatusSnapshot> {
+    this.closed = false;
+    this.activity = 'connecting';
+    this.lastError = null;
+    this.emitStatus();
+
+    try {
+      await this.api.ensureAuthenticated();
+      // Attempt join (idempotent on backend if bot already has a seat or game is already active with bot seated)
+      try {
+        await this.api.joinGame(this.gameId);
+      } catch (joinErr) {
+        console.warn(`[AiGameSession:${this.gameId}] joinGame returned non-200 (may already be seated):`, joinErr);
+      }
+
+      const fetched = await this.api.fetchGame(this.gameId);
+      this.playerId = fetched.playerId;
+      this.joined = true;
+      this.memoryStore.appendChat(
+        this.gameId,
+        'system',
+        'AI 队友已加入本局并建立连接，随时可以在下方和我沟通战术！',
+      );
+      this.connectWebSocket();
+      this.handleIncomingGame(fetched.game);
+      return this.getStatus();
+    } catch (err) {
+      this.activity = 'error';
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitStatus();
+      throw err;
+    }
+  }
+
+  stop(): void {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.connected = false;
+    this.activity = 'idle';
+    this.emitStatus();
+  }
+
+  private getCurrentMode(): PlayMode {
+    return this.mode;
+  }
+
+  setMode(newMode: PlayMode): SessionStatusSnapshot {
+    const prev = this.mode;
+    this.mode = newMode;
+    this.unsupportedNotice = null;
+    if (newMode === 'paused') {
+      this.activity = 'idle';
+    } else if (newMode === 'auto') {
+      if (this.pendingSuggestion) {
+        void this.confirmSuggestion();
+        return this.getStatus();
+      }
+      if (this.latestGame && prev !== 'auto') {
+        this.lastSubmittedQuestionKey = null;
+        this.scheduleQuestionCheck(this.latestGame);
+      }
+    } else if (newMode === 'suggest' && prev === 'paused' && this.latestGame) {
+      this.lastSubmittedQuestionKey = null;
+      this.scheduleQuestionCheck(this.latestGame);
+    }
+    this.emitStatus();
+    return this.getStatus();
+  }
+
+  setPresetDeck(presetDeckId: string): void {
+    this.presetDeckId = presetDeckId;
+    this.emitStatus();
+    if (this.latestGame) {
+      this.scheduleQuestionCheck(this.latestGame);
+    }
+  }
+
+  async resync(): Promise<SessionStatusSnapshot> {
+    const fetched = await this.api.fetchGame(this.gameId);
+    this.playerId = fetched.playerId;
+    this.joined = true;
+    this.lastSubmittedQuestionKey = null;
+    this.handlingQuestionKey = null;
+    this.pendingSuggestion = null;
+    this.handleIncomingGame(fetched.game);
+    return this.getStatus();
+  }
+
+  async confirmSuggestion(overrideChoiceIndex?: number): Promise<SessionStatusSnapshot> {
+    const suggestion = this.pendingSuggestion;
+    const formatted = this.pendingFormattedQuestion;
+    if (!suggestion) {
+      return this.getStatus();
+    }
+
+    let payload: AnswerPayload = suggestion.answerPayload;
+    let labelZh = suggestion.recommendedLabel;
+
+    if (
+      typeof overrideChoiceIndex === 'number' &&
+      formatted?.kind === 'choice' &&
+      formatted.options.some((o) => o.answerIndex === overrideChoiceIndex)
+    ) {
+      payload = formatted.buildAnswer(overrideChoiceIndex);
+      labelZh =
+        formatted.options.find((o) => o.answerIndex === overrideChoiceIndex)?.labelZh ?? labelZh;
+    }
+
+    this.pendingSuggestion = null;
+    this.pendingFormattedQuestion = null;
+    this.lastActionLabel = labelZh;
+    this.activity = 'idle';
+    this.emitStatus();
+
+    await this.sendAnswerPayload(payload);
+    return this.getStatus();
+  }
+
+  async chat(message: string, mirrorToLog?: boolean): Promise<{
+    replyZh: string;
+    agreementAdded: string | null;
+    status: SessionStatusSnapshot;
+  }> {
+    const prevActivity = this.activity;
+    this.activity = 'planning_l2';
+    this.emitStatus();
+
+    try {
+      const result = await this.router.handleUserChat(
+        this.gameId,
+        message,
+        this.latestState,
+      );
+
+      const shouldMirror = mirrorToLog ?? this.config.mirrorChatToGameLog;
+      const aiInvId = this.latestState?.aiInvestigatorId;
+      if (shouldMirror && aiInvId) {
+        const line = result.inGameCalloutZh || result.replyZh.slice(0, 120);
+        void this.api.sayInGameLog(this.gameId, aiInvId, line);
+      }
+
+      return {
+        replyZh: result.replyZh,
+        agreementAdded: result.agreementAdded,
+        status: this.getStatus(),
+      };
+    } finally {
+      this.activity = prevActivity === 'planning_l2' ? 'idle' : prevActivity;
+      this.emitStatus();
+    }
+  }
+
+  getStatus(): SessionStatusSnapshot {
+    const mem = this.memoryStore.getOrCreate(this.gameId);
+    return {
+      gameId: this.gameId,
+      connected: this.connected,
+      joined: this.joined,
+      playerId: this.playerId,
+      investigatorId: this.latestState?.aiInvestigatorId ?? null,
+      investigatorName:
+        this.latestState?.aiInvestigatorNameZh ?? (mem.aiInvestigatorName || null),
+      presetDeckId: this.presetDeckId,
+      mode: this.mode,
+      activity: this.activity,
+      lastReasoning: mem.lastReasoning,
+      lastTier: mem.lastTier as BrainTier | null,
+      lastActionLabel: this.lastActionLabel,
+      lastError: this.lastError,
+      unsupportedNotice: this.unsupportedNotice,
+      pendingSuggestion: this.pendingSuggestion,
+      scenarioSteps: this.latestGame?.scenarioSteps ?? 0,
+      phase: this.latestState?.phaseZh ?? this.latestGame?.phase ?? null,
+      gameState: this.latestGame?.gameState?.tag ?? null,
+      tacticalMemory: {
+        scenarioGoal: mem.scenarioGoal,
+        deckPlaybook: mem.deckPlaybook,
+        activeTurnPlan: mem.activeTurnPlan,
+        agreements: mem.agreements.filter((a) => a.active),
+      },
+      chatHistory: mem.chatHistory.slice(-30),
+      stats: this.decisionLogger.getStats(this.gameId),
+      models: this.router.modelsInfo,
+    };
+  }
+
+  private emitStatus(): void {
+    this.onStatusChange(this.getStatus());
+  }
+
+  private connectWebSocket(): void {
+    if (this.closed) return;
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+
+    const token = this.api.getToken();
+    if (!token) {
+      this.scheduleReconnect();
+      return;
+    }
+
+    const wsUrl = `${this.config.arkhamWsBaseUrl}/api/v1/arkham/games/${this.gameId}?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    ws.on('open', () => {
+      const wasReconnect = this.reconnectAttempts > 0;
+      this.connected = true;
+      this.reconnectAttempts = 0;
+      this.lastError = null;
+      if (this.activity === 'connecting') this.activity = 'idle';
+      this.emitStatus();
+      if (wasReconnect) {
+        void this.resync().catch((e) => console.warn('[AiGameSession] Resync after reconnect failed:', e));
+      }
+    });
+
+    ws.on('message', (data) => {
+      try {
+        const text = typeof data === 'string' ? data : data.toString('utf8');
+        const msg = JSON.parse(text) as { tag?: string; contents?: unknown };
+        this.handleServerMessage(msg);
+      } catch (err) {
+        console.warn(`[AiGameSession:${this.gameId}] Failed to parse WS message:`, err);
+      }
+    });
+
+    ws.on('close', () => {
+      this.connected = false;
+      this.emitStatus();
+      if (!this.closed) this.scheduleReconnect();
+    });
+
+    ws.on('error', (err) => {
+      console.warn(`[AiGameSession:${this.gameId}] WebSocket error:`, err.message);
+      this.lastError = `WebSocket 连接异常：${err.message}`;
+      this.emitStatus();
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer) return;
+    this.reconnectAttempts++;
+    const delayMs = Math.min(15_000, 1000 * Math.pow(1.6, Math.min(this.reconnectAttempts, 6)));
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      try {
+        await this.api.ensureAuthenticated();
+      } catch {
+        // retry on next tick
+      }
+      this.connectWebSocket();
+    }, delayMs);
+  }
+
+  private handleServerMessage(msg: { tag?: string; contents?: unknown }): void {
+    if (!msg || !msg.tag) return;
+    switch (msg.tag) {
+      case 'GameUpdate': {
+        const gameObj =
+          typeof msg.contents === 'string'
+            ? (JSON.parse(msg.contents) as RawGame)
+            : (msg.contents as RawGame);
+        if (gameObj && typeof gameObj === 'object') {
+          this.handleIncomingGame(gameObj);
+        }
+        return;
+      }
+      case 'GameError': {
+        const errText = String(msg.contents ?? 'Unknown GameError');
+        this.lastError = `引擎报错：${errText}`;
+        console.warn(`[AiGameSession:${this.gameId}] GameError: ${errText}`);
+        // Clear dedupe on stale question error and resync
+        if (/stale/i.test(errText)) {
+          this.lastSubmittedQuestionKey = null;
+          void this.resync().catch(() => {});
+        }
+        this.emitStatus();
+        return;
+      }
+      case 'RoomClosed': {
+        this.memoryStore.appendChat(this.gameId, 'system', '房间已关闭，AI 队友已断开连接。');
+        this.stop();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private handleIncomingGame(game: RawGame): void {
+    const prevSteps = this.lastScenarioSteps;
+    const prevPhase = this.latestGame?.phase;
+    const isScenarioTransition = prevPhase === 'CampaignPhase' && game.phase !== 'CampaignPhase';
+    const isUndo = prevSteps >= 0 && game.scenarioSteps < prevSteps && !isScenarioTransition;
+
+    this.latestGame = game;
+    this.lastScenarioSteps = game.scenarioSteps;
+
+    if (this.playerId) {
+      this.latestState = serializeGameState(game, this.playerId, this.db);
+      this.memoryStore.updateIdentity(this.gameId, {
+        scenarioName: this.latestState.scenarioNameZh,
+        aiInvestigatorCode: this.latestState.aiInvestigatorCode ?? undefined,
+        aiInvestigatorName: this.latestState.aiInvestigatorNameZh,
+        partnerInvestigatorCode: this.latestState.partnerInvestigatorCode ?? undefined,
+        partnerInvestigatorName: this.latestState.partnerInvestigatorNameZh,
+      });
+    }
+
+    if (isUndo) {
+      this.pendingSuggestion = null;
+      this.pendingFormattedQuestion = null;
+      this.handlingQuestionKey = null;
+      this.lastSubmittedQuestionKey = null;
+      this.unsupportedNotice = null;
+      this.memoryStore.appendChat(
+        this.gameId,
+        'system',
+        `检测到撤回操作（步数回到 ${game.scenarioSteps}），AI 已同步最新盘面。`,
+      );
+    }
+
+    // Clear stale pending suggestion if question changed or disappeared
+    if (this.pendingSuggestion && this.pendingSuggestion.scenarioSteps !== game.scenarioSteps) {
+      this.pendingSuggestion = null;
+      this.pendingFormattedQuestion = null;
+    }
+
+    this.emitStatus();
+    this.scheduleQuestionCheck(game);
+  }
+
+  private scheduleQuestionCheck(game: RawGame): void {
+    if (this.closed || !this.playerId) return;
+    if (game.gameState?.tag === 'IsOver') {
+      this.activity = 'idle';
+      this.emitStatus();
+      return;
+    }
+
+    const rawQuestion: RawQuestion | undefined = game.question?.[this.playerId];
+    if (!rawQuestion) {
+      if (this.activity !== 'error') this.activity = 'idle';
+      this.emitStatus();
+      return;
+    }
+
+    const qKey = `${game.scenarioSteps}:${JSON.stringify(rawQuestion)}`;
+    if (this.handlingQuestionKey === qKey || this.lastSubmittedQuestionKey === qKey) {
+      return;
+    }
+
+    if (this.mode === 'paused') {
+      this.activity = 'idle';
+      this.emitStatus();
+      return;
+    }
+
+    void this.processQuestion(game, rawQuestion, qKey);
+  }
+
+  private async processQuestion(
+    game: RawGame,
+    rawQuestion: RawQuestion,
+    qKey: string,
+  ): Promise<void> {
+    if (!this.playerId) return;
+    this.handlingQuestionKey = qKey;
+
+    try {
+      const state = this.latestState ?? serializeGameState(game, this.playerId, this.db);
+      const formatted = formatQuestion(rawQuestion, game, this.playerId, this.db);
+
+      // 1. Unsupported rare Question -> pause gracefully, notify user, never soft-lock
+      if (formatted.kind === 'unsupported') {
+        this.mode = 'paused';
+        this.activity = 'paused_unsupported';
+        this.unsupportedNotice = formatted.reasonZh;
+        this.memoryStore.appendChat(this.gameId, 'system', formatted.reasonZh);
+        this.emitStatus();
+        return;
+      }
+
+      // 2. Deck selection (ChooseDeck / ChooseJoinDeck)
+      if (formatted.kind === 'deck') {
+        const existingCodes = [
+          ...Object.values(game.investigators ?? {}).map((i) => i.cardCode),
+          ...formatted.usedInvestigators,
+        ];
+        const otherPlayersChoosingDeck = Object.entries(game.question ?? {}).some(
+          ([pid, q]) => pid !== this.playerId && (q?.tag === 'ChooseDeck' || q?.tag === 'ChooseJoinDeck'),
+        );
+
+        // In "auto" complementary mode, wait for the human teammate to pick their deck first
+        // so AI can pick the ideal complementary partner with zero duplicate-investigator collision!
+        if (this.presetDeckId === 'auto' && existingCodes.length === 0 && otherPlayersChoosingDeck) {
+          if (!this.notifiedWaitingForPartnerDeck) {
+            this.notifiedWaitingForPartnerDeck = true;
+            this.memoryStore.appendChat(
+              this.gameId,
+              'assistant',
+              '等你先选好你的调查员，我会自动为你匹配最佳互补搭档（例如你选罗兰我选黛西）！',
+              { tier: 'L0' },
+            );
+          }
+          this.activity = 'idle';
+          this.emitStatus();
+          return;
+        }
+
+        const chosenPreset =
+          this.presetDeckId === 'auto'
+            ? recommendPartnerDeck(existingCodes)
+            : getPresetDeck(this.presetDeckId);
+
+        // Avoid duplicate investigator collision if user picked the same one
+        const takenSet = new Set(existingCodes.map((c) => c.replace(/^c/, '')));
+        const finalPreset = takenSet.has(chosenPreset.investigatorCode)
+          ? recommendPartnerDeck(existingCodes)
+          : chosenPreset;
+
+        this.presetDeckId = finalPreset.id;
+        const payload = formatted.buildAnswer(finalPreset.decklist);
+        this.lastActionLabel = `选择牌组：${finalPreset.investigatorNameZh}`;
+        this.memoryStore.recordDecisionReasoning(
+          this.gameId,
+          `已选择预设牌组「${finalPreset.investigatorNameZh}」（${finalPreset.roleLabelZh}），与你搭档开局！`,
+          'L0',
+        );
+        this.memoryStore.appendChat(
+          this.gameId,
+          'assistant',
+          `我选择了「${finalPreset.investigatorNameZh}」（${finalPreset.roleLabelZh}）与你组队：${finalPreset.summaryZh}`,
+          { tier: 'L0' },
+        );
+        this.lastSubmittedQuestionKey = qKey;
+        this.emitStatus();
+        await this.sendAnswerPayload(payload);
+        return;
+      }
+
+      // 3. Empty choices guard (e.g. parked Read waiting on lead investigator)
+      if (formatted.kind === 'choice' && formatted.options.length === 0) {
+        this.activity = 'idle';
+        this.emitStatus();
+        return;
+      }
+
+      // 4. Route through L0 -> L1 -> L2 Brain
+      const isAuto = this.mode === 'auto';
+      const outcome = await this.router.decide(
+        this.gameId,
+        game.scenarioSteps,
+        state,
+        formatted,
+        isAuto,
+        {
+          onActivityChange: (act) => {
+            this.activity = act;
+            this.emitStatus();
+          },
+        },
+      );
+
+      // Re-verify board hasn't moved while model was thinking (stale protection!)
+      if (this.closed || this.latestGame?.scenarioSteps !== game.scenarioSteps) {
+        return;
+      }
+
+      const enterSuggestMode = () => {
+        this.pendingFormattedQuestion = formatted;
+        this.pendingSuggestion = {
+          id: crypto.randomUUID(),
+          scenarioSteps: game.scenarioSteps,
+          questionSummary: formatted.promptZh,
+          options:
+            formatted.kind === 'choice'
+              ? formatted.options.map((o) => ({
+                  index: o.answerIndex,
+                  label: o.labelZh,
+                }))
+              : [],
+          recommendedLabel: outcome.selectedLabelZh,
+          reasoning: outcome.reasoningZh,
+          tier: outcome.tier,
+          confidence: outcome.confidence,
+          answerPayload: outcome.answerPayload,
+          createdAt: new Date().toISOString(),
+        };
+        this.activity = 'awaiting_confirm';
+        this.emitStatus();
+      };
+
+      if (this.mode === 'suggest') {
+        enterSuggestMode();
+        return;
+      }
+
+      if (this.mode !== 'auto') {
+        this.activity = 'idle';
+        this.emitStatus();
+        return;
+      }
+
+      // Auto-play pacing delay (only for non-L0 or gentle 120ms for L0 so UI updates cleanly)
+      const waitMs = outcome.tier === 'L0' ? Math.min(120, this.config.actionDelayMs) : this.config.actionDelayMs;
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+
+      if (this.closed || this.latestGame?.scenarioSteps !== game.scenarioSteps) {
+        this.activity = 'idle';
+        this.emitStatus();
+        return;
+      }
+
+      const modeAfterWait = this.getCurrentMode();
+      if (modeAfterWait === 'suggest') {
+        enterSuggestMode();
+        return;
+      }
+
+      if (modeAfterWait !== 'auto') {
+        this.activity = 'idle';
+        this.emitStatus();
+        return;
+      }
+
+      this.lastSubmittedQuestionKey = qKey;
+      this.lastActionLabel = outcome.selectedLabelZh;
+      this.activity = 'idle';
+
+      // Optional brief in-character table talk for notable L2 plays
+      if (outcome.chatCalloutZh) {
+        this.memoryStore.appendChat(this.gameId, 'assistant', outcome.chatCalloutZh, {
+          tier: outcome.tier,
+          mirroredToLog: this.config.mirrorChatToGameLog,
+        });
+        if (this.config.mirrorChatToGameLog && state.aiInvestigatorId) {
+          void this.api.sayInGameLog(this.gameId, state.aiInvestigatorId, outcome.chatCalloutZh);
+        }
+      }
+
+      this.emitStatus();
+      await this.sendAnswerPayload(outcome.answerPayload);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.activity = 'error';
+      console.error(`[AiGameSession:${this.gameId}] processQuestion failed:`, err);
+      this.emitStatus();
+    } finally {
+      if (this.handlingQuestionKey === qKey) {
+        this.handlingQuestionKey = null;
+      }
+    }
+  }
+
+  private async sendAnswerPayload(payload: AnswerPayload): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+      return;
+    }
+    // HTTP fallback if WS momentarily reconnecting
+    await this.api.submitAnswerHttp(this.gameId, payload);
+  }
+}

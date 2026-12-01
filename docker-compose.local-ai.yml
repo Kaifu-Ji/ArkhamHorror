@@ -1,0 +1,159 @@
+# Local Arkham Horror LCG + AI Teammate Docker Compose Stack
+# Zero Haskell compilation: uses official prebuilt halogenandtoast/arkham-horror:latest
+# alongside our Vite-built frontend/dist and the Node 24 ai-teammate service.
+#
+# Quick start:
+#   1. Copy .env.example to .env and fill in your Azure Foundry / DeepSeek / Gemini keys
+#   2. Build frontend once (or after UI edits):  cd frontend && npm ci && npm run build
+#   3. Start stack:  docker compose -f docker-compose.local-ai.yml up -d --build
+#   4. Play on PC:   http://localhost:3080
+#      Play on iPad: http://<YOUR_PC_LAN_IP>:3080  (e.g. http://192.168.50.165:3080)
+#   5. Stop stack:   docker compose -f docker-compose.local-ai.yml down
+
+name: arkham-local-ai
+
+services:
+  db:
+    image: postgres:14.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-arkham_pg_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arkham_local_ai_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-arkham-horror-backend}
+    ports:
+      - "127.0.0.1:${AI_DB_PORT:-5434}:5432"
+    user: postgres
+    cap_drop:
+      - ALL
+    mem_limit: 512M
+    volumes:
+      - arkham_local_ai_pgdata:/var/lib/postgresql/data:rw
+      - ./setup.sql:/docker-entrypoint-initdb.d/create_tables.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 90s
+
+  migrate:
+    image: postgres:14.6-alpine
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-arkham_pg_user}
+      PGDATABASE: ${POSTGRES_DB:-arkham-horror-backend}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arkham_local_ai_dev_pass}
+    entrypoint: ["sh", "/migrate.sh"]
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./migrate.sh:/migrate.sh:ro
+
+  web:
+    image: halogenandtoast/arkham-horror:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-arkham_pg_user}
+      PGDATABASE: ${POSTGRES_DB:-arkham-horror-backend}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arkham_local_ai_dev_pass}
+      ASSET_HOST: ${ASSET_HOST:-https://assets.arkhamhorror.app}
+      CUSTOM_CARD_ART_DIR: /tmp/arkham-custom-art
+      REPORT_IMAGE_DIR: /tmp/arkham-reports
+    ports:
+      # Bound on 0.0.0.0 so iPad/phone on home Wi-Fi can open http://<LAN_IP>:3080 directly
+      - "0.0.0.0:${ARKHAM_WEB_PORT:-3080}:3000"
+    volumes:
+      - ./frontend/dist:/opt/arkham/src/frontend/dist:ro
+      - ./nginx.local-ai.conf:/opt/arkham/src/backend/prod.nginxconf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  ai-teammate:
+    build:
+      context: .
+      dockerfile: ai-teammate/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      AI_TEAMMATE_HOST: 0.0.0.0
+      AI_TEAMMATE_PORT: 3100
+      ARKHAM_BACKEND_URL: http://web:3000
+      ARKHAM_WS_URL: ws://web:3000
+      AI_BOT_USERNAME: ${AI_BOT_USERNAME:-arkham_ai_teammate}
+      AI_BOT_EMAIL: ${AI_BOT_EMAIL:-ai-teammate@local.arkham}
+      AI_BOT_PASSWORD: ${AI_BOT_PASSWORD:-ArkhamLocalAI2026!}
+      CARDS_EN_PATH: /app/assets/cards_en.json
+      LOCALES_EN_DIR: /app/assets/locales/en
+      CARDS_ZH_PATH: /app/assets/cards_zh-cn.json
+      LOCALES_ZH_DIR: /app/assets/locales/zh-cn
+      AI_DATA_DIR: /app/data
+      AI_ACTION_DELAY_MS: ${AI_ACTION_DELAY_MS:-450}
+      AI_MIRROR_CHAT_TO_LOG: ${AI_MIRROR_CHAT_TO_LOG:-true}
+
+      # System 1 (Microsoft-Decision-1.1 on Azure Foundry)
+      SYSTEM1_ENABLED: ${SYSTEM1_ENABLED:-true}
+      SYSTEM1_ENDPOINT: ${SYSTEM1_ENDPOINT:-}
+      SYSTEM1_DEPLOYMENT: ${SYSTEM1_DEPLOYMENT:-arkham-decision-1-1}
+      SYSTEM1_API_KEY: ${SYSTEM1_API_KEY:-}
+      SYSTEM1_AUTH_MODE: ${SYSTEM1_AUTH_MODE:-api-key}
+      SYSTEM1_CONFIDENCE_THRESHOLD: ${SYSTEM1_CONFIDENCE_THRESHOLD:-0.72}
+      SYSTEM1_ESCALATE_NOUL_THRESHOLD: ${SYSTEM1_ESCALATE_NOUL_THRESHOLD:-0.65}
+
+      # System 2 (Swappable: azure-foundry | deepseek | gemini | openai-compatible)
+      SYSTEM2_PROVIDER: ${SYSTEM2_PROVIDER:-azure-foundry}
+      SYSTEM2_MAX_TOKENS: ${SYSTEM2_MAX_TOKENS:-1600}
+      SYSTEM2_TEMPERATURE: ${SYSTEM2_TEMPERATURE:-0.3}
+      SYSTEM2_REASONING_EFFORT: ${SYSTEM2_REASONING_EFFORT:-low}
+
+      AZURE_FOUNDRY_ENDPOINT: ${AZURE_FOUNDRY_ENDPOINT:-}
+      AZURE_FOUNDRY_API_KEY: ${AZURE_FOUNDRY_API_KEY:-}
+      AZURE_FOUNDRY_AUTH_MODE: ${AZURE_FOUNDRY_AUTH_MODE:-api-key}
+      AZURE_FOUNDRY_S2_ENDPOINT: ${AZURE_FOUNDRY_S2_ENDPOINT:-}
+      AZURE_FOUNDRY_S2_API_KEY: ${AZURE_FOUNDRY_S2_API_KEY:-}
+      AZURE_FOUNDRY_S2_DEPLOYMENT: ${AZURE_FOUNDRY_S2_DEPLOYMENT:-arkham-gpt-6-1-terra}
+      AZURE_FOUNDRY_API_MODE: ${AZURE_FOUNDRY_API_MODE:-auto}
+      AZURE_FOUNDRY_API_VERSION: ${AZURE_FOUNDRY_API_VERSION:-2024-05-01-preview}
+
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+
+      OPENAI_COMPAT_BASE_URL: ${OPENAI_COMPAT_BASE_URL:-}
+      OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
+      OPENAI_COMPAT_MODEL: ${OPENAI_COMPAT_MODEL:-}
+    ports:
+      - "127.0.0.1:${AI_TEAMMATE_HOST_PORT:-3100}:3100"
+    volumes:
+      - ./frontend/public/cards_en.json:/app/assets/cards_en.json:ro
+      - ./frontend/public/cards_zh-cn.json:/app/assets/cards_zh-cn.json:ro
+      - ./frontend/src/locales/en:/app/assets/locales/en:ro
+      - ./frontend/src/locales/zh-cn:/app/assets/locales/zh-cn:ro
+      - ./ai-teammate/data:/app/data:rw
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  arkham_local_ai_pgdata:

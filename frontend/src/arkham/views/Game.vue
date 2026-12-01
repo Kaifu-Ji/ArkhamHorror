@@ -114,6 +114,7 @@ import CardOverlay from '@/arkham/components/CardOverlay.vue'
 import CardView from '@/arkham/components/Card.vue'
 import MultiplayerLobby from '@/arkham/components/MultiplayerLobby.vue'
 import GameLog from '@/arkham/components/GameLog.vue'
+import AiTeammatePanel from '@/arkham/components/AiTeammatePanel.vue'
 import ExportLogDialog from '@/arkham/components/ExportLogDialog.vue'
 import type { LogEntry, LogRow } from '@/arkham/types/GameLog'
 import {
@@ -505,6 +506,8 @@ const tarotCards = ref<TarotCard[]>([])
 const uiLock = ref<boolean>(false)
 const showSettings = ref(false)
 const showHistory = ref(false)
+const showAiPanel = ref(false)
+const aiHeaderStatus = ref({ available: false, joined: false, activity: 'idle', pending: false })
 const processing = ref(false)
 // The spinner is only worth showing for a wait a player would otherwise wonder
 // about. Most answers round-trip in well under this, so gating it behind a delay
@@ -3485,6 +3488,21 @@ onUnmounted(() => {
           <ExclamationTriangleIcon aria-hidden="true" /> {{ $t('fileBug') }}
         </button>
       </div>
+      <div v-if="!spectate" class="game-bar-item" :class="{ active: showAiPanel }">
+        <button :aria-pressed="showAiPanel" @click="showAiPanel = !showAiPanel">
+          <span
+            class="ai-bar-dot"
+            :class="{
+              'ai-bar-dot--ready': aiHeaderStatus.joined && aiHeaderStatus.activity === 'idle',
+              'ai-bar-dot--thinking': aiHeaderStatus.activity === 'thinking_l1' || aiHeaderStatus.activity === 'planning_l2',
+              'ai-bar-dot--pending': aiHeaderStatus.pending,
+              'ai-bar-dot--warn': aiHeaderStatus.activity === 'paused_unsupported' || aiHeaderStatus.activity === 'error',
+            }"
+            aria-hidden="true"
+          ></span>
+          AI 队友
+        </button>
+      </div>
       <template v-for="item in menuItems" :key="item.id">
         <div v-if="item.nested === null || item.nested === undefined">
           <button @click="item.action">
@@ -3842,10 +3860,47 @@ onUnmounted(() => {
         @close="showExportLog = false"
       />
     </Teleport>
+    <Teleport to="body">
+      <AiTeammatePanel
+        v-if="!spectate && game !== null"
+        :game-id="gameId"
+        :game-state="game.gameState.tag"
+        v-model:open="showAiPanel"
+        @status-change="aiHeaderStatus = $event"
+      />
+    </Teleport>
   </div>
 </template>
 
 <style lang="scss" scoped>
+.ai-bar-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.ai-bar-dot--ready {
+  background: #22c55e;
+}
+
+.ai-bar-dot--thinking {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+}
+
+.ai-bar-dot--pending {
+  background: #818cf8;
+  box-shadow: 0 0 6px rgba(129, 140, 248, 0.85);
+}
+
+.ai-bar-dot--warn {
+  background: #ef4444;
+}
+
 /* Fetching an archive is a download of every step a game ever took, which can
  * take a while, so it gets a standing indicator rather than only a toast. */
 .archive-restoring {
