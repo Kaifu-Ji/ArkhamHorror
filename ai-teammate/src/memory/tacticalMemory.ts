@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { BrainTier, ChatMessage, TacticalAgreement, TacticalMemory } from '../types/ai.js';
+import type {
+  BrainTier,
+  ChatMessage,
+  RecordedAction,
+  TacticalAgreement,
+  TacticalMemory,
+  TurnSummaryEntry,
+} from '../types/ai.js';
 
 export class TacticalMemoryStore {
   private readonly dir: string;
@@ -25,6 +32,8 @@ export class TacticalMemoryStore {
     if (fs.existsSync(fp)) {
       try {
         const loaded = JSON.parse(fs.readFileSync(fp, 'utf8')) as TacticalMemory;
+        if (!Array.isArray(loaded.recentActions)) loaded.recentActions = [];
+        if (!Array.isArray(loaded.turnSummaries)) loaded.turnSummaries = [];
         this.cache.set(gameId, loaded);
         return loaded;
       } catch {
@@ -45,6 +54,8 @@ export class TacticalMemoryStore {
       activeTurnPlanRound: 0,
       agreements: [],
       chatHistory: [],
+      recentActions: [],
+      turnSummaries: [],
       lastReasoning: '',
       lastTier: null,
       updatedAt: new Date().toISOString(),
@@ -165,6 +176,39 @@ export class TacticalMemoryStore {
     }
     this.save(mem);
     return msg;
+  }
+
+  appendRecentAction(gameId: string, action: Omit<RecordedAction, 'id' | 'timestamp'>): RecordedAction {
+    const mem = this.getOrCreate(gameId);
+    const entry: RecordedAction = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...action,
+    };
+    mem.recentActions.push(entry);
+    if (mem.recentActions.length > 40) {
+      mem.recentActions = mem.recentActions.slice(-40);
+    }
+    this.save(mem);
+    return entry;
+  }
+
+  appendTurnSummary(
+    gameId: string,
+    summary: Omit<TurnSummaryEntry, 'id' | 'timestamp'>,
+  ): TurnSummaryEntry {
+    const mem = this.getOrCreate(gameId);
+    const entry: TurnSummaryEntry = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...summary,
+    };
+    mem.turnSummaries.push(entry);
+    if (mem.turnSummaries.length > 20) {
+      mem.turnSummaries = mem.turnSummaries.slice(-20);
+    }
+    this.save(mem);
+    return entry;
   }
 
   formatForPrompt(gameId: string, compact = false): string {

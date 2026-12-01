@@ -35,6 +35,31 @@ export interface TacticalAgreement {
   active: boolean;
 }
 
+export interface RecordedAction {
+  id: string;
+  timestamp: string;
+  round: number;
+  phase: string;
+  phaseZh: string;
+  scenarioSteps: number;
+  tier: BrainTier;
+  category: string;
+  labelZh: string;
+  compactZh: string;
+  reasoningZh: string;
+}
+
+export interface TurnSummaryEntry {
+  id: string;
+  timestamp: string;
+  round: number;
+  phase: string;
+  phaseZh: string;
+  investigatorName: string;
+  summaryZh: string;
+  actions: string[];
+}
+
 export interface TacticalMemory {
   gameId: string;
   scenarioName: string;
@@ -48,6 +73,8 @@ export interface TacticalMemory {
   activeTurnPlanRound: number;
   agreements: TacticalAgreement[];
   chatHistory: ChatMessage[];
+  recentActions: RecordedAction[];
+  turnSummaries: TurnSummaryEntry[];
   lastReasoning: string;
   lastTier: BrainTier | null;
   updatedAt: string;
@@ -120,6 +147,8 @@ export interface SessionStatusSnapshot {
     activeTurnPlan: string;
     agreements: TacticalAgreement[];
   };
+  recentActions: RecordedAction[];
+  turnSummaries: TurnSummaryEntry[];
   chatHistory: ChatMessage[];
   stats: DecisionStatsSummary;
   models: {

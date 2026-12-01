@@ -41,8 +41,16 @@ const confirming = ref(false)
 const actionError = ref<string | null>(null)
 const chatInput = ref('')
 const mirrorToLog = ref(true)
+const showActionSummary = ref(true)
 const showMemoryDetails = ref(false)
 const chatListRef = ref<HTMLElement | null>(null)
+
+const reversedTurnSummaries = computed(() =>
+  [...(status.value?.turnSummaries ?? [])].reverse(),
+)
+const reversedRecentActions = computed(() =>
+  [...(status.value?.recentActions ?? [])].reverse().slice(0, 12),
+)
 
 let unsubscribeSse: (() => void) | null = null
 
@@ -411,6 +419,47 @@ onUnmounted(() => {
             >
               {{ opt.label }}
             </button>
+          </div>
+        </section>
+
+        <!-- Collapsible Teammate Action Summary (per-turn recaps + step timeline) -->
+        <section
+          v-if="reversedTurnSummaries.length || reversedRecentActions.length"
+          class="ai-card ai-card--compact"
+        >
+          <button
+            type="button"
+            class="ai-accordion-toggle"
+            @click="showActionSummary = !showActionSummary"
+          >
+            <span>
+              队友行动摘要（{{ reversedTurnSummaries.length }} 轮小结 · {{ status.recentActions?.length ?? 0 }} 步）
+            </span>
+            <span>{{ showActionSummary ? '▾' : '▸' }}</span>
+          </button>
+          <div v-if="showActionSummary" class="ai-timeline-body">
+            <div v-if="reversedTurnSummaries.length" class="ai-summary-list">
+              <article
+                v-for="ts in reversedTurnSummaries.slice(0, 4)"
+                :key="ts.id"
+                class="ai-turn-recap"
+              >
+                <div class="ai-turn-recap__meta">
+                  <span class="ai-turn-recap__badge">第 {{ ts.round }} 轮 · {{ ts.phaseZh }}</span>
+                </div>
+                <p class="ai-turn-recap__text">{{ ts.summaryZh }}</p>
+              </article>
+            </div>
+            <div v-if="reversedRecentActions.length" class="ai-steps-block">
+              <div class="ai-mem-label">近期关键行动</div>
+              <ul class="ai-steps-list">
+                <li v-for="act in reversedRecentActions.slice(0, 8)" :key="act.id" class="ai-step-row">
+                  <span class="ai-tier-pill" :class="`tier--${act.tier.toLowerCase()}`">{{ act.tier }}</span>
+                  <span class="ai-step-phase">R{{ act.round }}·{{ act.phaseZh.slice(0, 2) }}</span>
+                  <span class="ai-step-label" :title="act.reasoningZh">{{ act.compactZh }}</span>
+                </li>
+              </ul>
+            </div>
           </div>
         </section>
 
@@ -814,6 +863,78 @@ onUnmounted(() => {
   font-weight: 600;
   cursor: pointer;
   padding: 2px 0;
+}
+
+.ai-timeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ai-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-turn-recap {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.ai-turn-recap__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 3px;
+}
+
+.ai-turn-recap__badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: #93c5fd;
+}
+
+.ai-turn-recap__text {
+  margin: 0;
+  font-size: 12px;
+  color: #e2e8f0;
+  line-height: 1.45;
+}
+
+.ai-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-step-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #dbe4f0;
+}
+
+.ai-step-phase {
+  color: #94a3b8;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.ai-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ai-memory-body {

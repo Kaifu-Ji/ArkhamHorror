@@ -102,7 +102,8 @@ services:
       CARDS_ZH_PATH: /app/assets/cards_zh-cn.json
       LOCALES_ZH_DIR: /app/assets/locales/zh-cn
       AI_DATA_DIR: /app/data
-      AI_ACTION_DELAY_MS: ${AI_ACTION_DELAY_MS:-450}
+      AI_ACTION_DELAY_MS: ${AI_ACTION_DELAY_MS:-500}
+      AI_L0_ACTION_DELAY_MS: ${AI_L0_ACTION_DELAY_MS:-500}
       AI_MIRROR_CHAT_TO_LOG: ${AI_MIRROR_CHAT_TO_LOG:-true}
 
       # System 1 (Microsoft-Decision-1.1 on Azure Foundry)

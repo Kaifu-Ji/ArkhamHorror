@@ -86,6 +86,8 @@ export class SessionManager {
         activeTurnPlan: mem.activeTurnPlan,
         agreements: mem.agreements.filter((a) => a.active),
       },
+      recentActions: mem.recentActions.slice(-25),
+      turnSummaries: mem.turnSummaries.slice(-12),
       chatHistory: mem.chatHistory.slice(-30),
       stats: this.decisionLogger.getStats(gameId),
       models: this.router.modelsInfo,

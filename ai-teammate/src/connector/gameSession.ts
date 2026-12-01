@@ -16,6 +16,12 @@ import { formatQuestion, type FormattedQuestion } from '../translator/choiceForm
 import { DecisionRouter } from '../brain/decisionRouter.js';
 import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
 import { DecisionLogger } from '../memory/decisionLogger.js';
+import {
+  TurnNarrator,
+  compactActionLabel,
+  isMeaningfulAction,
+  type FlushedTurnSummary,
+} from '../memory/turnNarrator.js';
 import { ArkhamApiClient } from './arkhamApi.js';
 
 export type StatusListener = (snapshot: SessionStatusSnapshot) => void;
@@ -46,6 +52,7 @@ export class AiGameSession {
   private handlingQuestionKey: string | null = null;
   private lastSubmittedQuestionKey: string | null = null;
   private notifiedWaitingForPartnerDeck = false;
+  private readonly narrator = new TurnNarrator();
 
   constructor(
     readonly gameId: string,
@@ -192,7 +199,19 @@ export class AiGameSession {
 
     this.pendingSuggestion = null;
     this.pendingFormattedQuestion = null;
-    this.lastActionLabel = labelZh;
+    if (this.latestGame && this.latestState && formatted) {
+      this.trackSubmittedDecision(
+        this.latestGame,
+        this.latestState,
+        formatted,
+        payload,
+        labelZh,
+        suggestion.reasoning,
+        suggestion.tier,
+      );
+    } else {
+      this.lastActionLabel = labelZh;
+    }
     this.activity = 'idle';
     this.emitStatus();
 
@@ -262,6 +281,8 @@ export class AiGameSession {
         activeTurnPlan: mem.activeTurnPlan,
         agreements: mem.agreements.filter((a) => a.active),
       },
+      recentActions: mem.recentActions.slice(-25),
+      turnSummaries: mem.turnSummaries.slice(-12),
       chatHistory: mem.chatHistory.slice(-30),
       stats: this.decisionLogger.getStats(this.gameId),
       models: this.router.modelsInfo,
@@ -406,11 +427,17 @@ export class AiGameSession {
       this.handlingQuestionKey = null;
       this.lastSubmittedQuestionKey = null;
       this.unsupportedNotice = null;
+      this.narrator.reset();
       this.memoryStore.appendChat(
         this.gameId,
         'system',
         `检测到撤回操作（步数回到 ${game.scenarioSteps}），AI 已同步最新盘面。`,
       );
+    } else if (this.playerId) {
+      const flushed = this.narrator.observeGame(game, this.playerId, this.db);
+      if (flushed) {
+        this.publishTurnSummary(flushed, this.latestState?.aiInvestigatorId ?? null);
+      }
     }
 
     // Clear stale pending suggestion if question changed or disappeared
@@ -605,8 +632,17 @@ export class AiGameSession {
         return;
       }
 
-      // Auto-play pacing delay (only for non-L0 or gentle 120ms for L0 so UI updates cleanly)
-      const waitMs = outcome.tier === 'L0' ? Math.min(120, this.config.actionDelayMs) : this.config.actionDelayMs;
+      // Gentle pacing so rapid L0 bursts never flash past unreadably in active play
+      const isSetupOrTransition =
+        game.phase === 'CampaignPhase' ||
+        formatted.category === 'campaign_continue' ||
+        formatted.category === 'story_read';
+      const waitMs =
+        outcome.tier === 'L0'
+          ? isSetupOrTransition
+            ? Math.min(250, this.config.l0ActionDelayMs)
+            : this.config.l0ActionDelayMs
+          : this.config.actionDelayMs;
       if (waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
@@ -630,7 +666,15 @@ export class AiGameSession {
       }
 
       this.lastSubmittedQuestionKey = qKey;
-      this.lastActionLabel = outcome.selectedLabelZh;
+      this.trackSubmittedDecision(
+        game,
+        state,
+        formatted,
+        outcome.answerPayload,
+        outcome.selectedLabelZh,
+        outcome.reasoningZh,
+        outcome.tier,
+      );
       this.activity = 'idle';
 
       // Optional brief in-character table talk for notable L2 plays
@@ -655,6 +699,74 @@ export class AiGameSession {
       if (this.handlingQuestionKey === qKey) {
         this.handlingQuestionKey = null;
       }
+    }
+  }
+
+  private trackSubmittedDecision(
+    game: RawGame,
+    state: SerializedGameState,
+    formatted: FormattedQuestion,
+    payload: AnswerPayload,
+    labelZh: string,
+    reasoningZh: string,
+    tier: BrainTier,
+  ): void {
+    const chosenOpt =
+      formatted.kind === 'choice' && payload.tag === 'Answer'
+        ? formatted.options.find((o) => o.answerIndex === payload.contents.choice)
+        : undefined;
+
+    if (chosenOpt?.kind === 'end_turn') {
+      if (this.playerId) {
+        const flushed = this.narrator.flushOnEndTurn(game, this.playerId, this.db);
+        if (flushed) {
+          this.publishTurnSummary(flushed, state.aiInvestigatorId);
+        }
+      }
+      if (!this.lastActionLabel) this.lastActionLabel = labelZh;
+      return;
+    }
+
+    const meaningful = isMeaningfulAction({
+      rawTag: chosenOpt?.rawTag,
+      optionKind: chosenOpt?.kind,
+      category: formatted.category,
+      labelZh,
+    });
+
+    if (meaningful) {
+      const compactZh = compactActionLabel(labelZh);
+      this.lastActionLabel = labelZh;
+      if (this.playerId) {
+        this.narrator.recordMeaningfulAction(game, this.playerId, this.db, compactZh, tier);
+      }
+      this.memoryStore.appendRecentAction(this.gameId, {
+        round: state.roundHint,
+        phase: state.phaseEn,
+        phaseZh: state.phaseZh,
+        scenarioSteps: game.scenarioSteps,
+        tier,
+        category: formatted.category,
+        labelZh,
+        compactZh,
+        reasoningZh,
+      });
+    } else if (!this.lastActionLabel) {
+      this.lastActionLabel = labelZh;
+    }
+  }
+
+  private publishTurnSummary(
+    flushed: FlushedTurnSummary,
+    aiInvestigatorId: string | null,
+  ): void {
+    this.memoryStore.appendTurnSummary(this.gameId, flushed);
+    this.memoryStore.appendChat(this.gameId, 'assistant', flushed.summaryZh, {
+      tier: 'L0',
+      mirroredToLog: this.config.mirrorChatToGameLog,
+    });
+    if (this.config.mirrorChatToGameLog && aiInvestigatorId) {
+      void this.api.sayInGameLog(this.gameId, aiInvestigatorId, flushed.summaryZh);
     }
   }
 

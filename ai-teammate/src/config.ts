@@ -18,6 +18,7 @@ export interface AppConfig {
   localesZhDir: string;
   dataDir: string;
   actionDelayMs: number;
+  l0ActionDelayMs: number;
   mirrorChatToGameLog: boolean;
 
   system1: {
@@ -172,7 +173,8 @@ export function loadConfig(): AppConfig {
     cardsZhPath: process.env.CARDS_ZH_PATH || defaultRepoPath('frontend/public/cards_zh-cn.json'),
     localesZhDir: process.env.LOCALES_ZH_DIR || defaultRepoPath('frontend/src/locales/zh-cn'),
     dataDir: process.env.AI_DATA_DIR || path.resolve(process.cwd(), 'data'),
-    actionDelayMs: parseNum(process.env.AI_ACTION_DELAY_MS, 450),
+    actionDelayMs: parseNum(process.env.AI_ACTION_DELAY_MS, 500),
+    l0ActionDelayMs: parseNum(process.env.AI_L0_ACTION_DELAY_MS, 500),
     mirrorChatToGameLog: parseBool(process.env.AI_MIRROR_CHAT_TO_LOG, true),
 
     system1: {

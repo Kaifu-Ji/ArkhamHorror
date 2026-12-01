@@ -57,6 +57,31 @@ export interface AiDecisionStats {
   escalations: number
 }
 
+export interface AiRecordedAction {
+  id: string
+  timestamp: string
+  round: number
+  phase: string
+  phaseZh: string
+  scenarioSteps: number
+  tier: AiBrainTier
+  category: string
+  labelZh: string
+  compactZh: string
+  reasoningZh: string
+}
+
+export interface AiTurnSummaryEntry {
+  id: string
+  timestamp: string
+  round: number
+  phase: string
+  phaseZh: string
+  investigatorName: string
+  summaryZh: string
+  actions: string[]
+}
+
 export interface AiSessionStatus {
   gameId: string
   connected: boolean
@@ -82,6 +107,8 @@ export interface AiSessionStatus {
     activeTurnPlan: string
     agreements: AiTacticalAgreement[]
   }
+  recentActions?: AiRecordedAction[]
+  turnSummaries?: AiTurnSummaryEntry[]
   chatHistory: AiChatMessage[]
   stats: AiDecisionStats
   models: {

@@ -15,6 +15,7 @@ import {
 } from '../translator/choiceFormatter.js';
 import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
 import { DecisionLogger } from '../memory/decisionLogger.js';
+import { isMeaningfulAction } from '../memory/turnNarrator.js';
 import { evaluateL0Rule } from './l0Rules.js';
 import { SystemOneClient, type SystemOneResult } from './systemOneClient.js';
 import { extractJsonObject, type System2Client } from './systemTwoClient.js';
@@ -570,7 +571,21 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
     outcome: BrainDecisionOutcome,
     autoSubmitted: boolean,
   ): void {
-    this.memoryStore.recordDecisionReasoning(gameId, outcome.reasoningZh, outcome.tier);
+    const payload = outcome.answerPayload;
+    const chosenOpt =
+      question.kind === 'choice' && payload.tag === 'Answer'
+        ? question.options.find((o) => o.answerIndex === payload.contents.choice)
+        : undefined;
+    const meaningful = isMeaningfulAction({
+      rawTag: chosenOpt?.rawTag,
+      optionKind: chosenOpt?.kind,
+      category: question.category,
+      labelZh: outcome.selectedLabelZh,
+    });
+    const mem = this.memoryStore.getOrCreate(gameId);
+    if (meaningful || !mem.lastReasoning) {
+      this.memoryStore.recordDecisionReasoning(gameId, outcome.reasoningZh, outcome.tier);
+    }
     const entry: DecisionLogEntry = {
       timestamp: new Date().toISOString(),
       gameId,
