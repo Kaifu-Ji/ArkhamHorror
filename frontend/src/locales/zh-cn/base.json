@@ -272,6 +272,14 @@
     "lastPlayed": "上次游玩：{date}",
     "neverPlayed": "从未游玩"
   },
+  "starterDecks": {
+    "title": "入门牌组",
+    "description": "将一套可直接游玩的 0 经验值牌组导入你的收藏。",
+    "import": "导入牌组",
+    "importing": "正在导入…",
+    "imported": "已导入 {investigator} 的入门牌组。",
+    "importFailed": "无法导入入门牌组，请重试。"
+  },
   "deckList": {
     "newDeck": "新牌组",
     "saveToDeckList": "保存到牌组列表",

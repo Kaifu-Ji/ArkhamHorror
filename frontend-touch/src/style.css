@@ -200,6 +200,8 @@ label { display: grid; gap: 5px; }
 .expanded .tray-card .card-art { height: clamp(95px, 22vh, 220px); }
 .actionable { border-color: #e1bc7f; box-shadow: inset 0 0 0 1px #e1bc7f, 0 5px 16px #ab713426; }
 .card-art { border-radius: 4px; background: #191d19; object-fit: contain; }
+.card-art.card-loading, .card-art.card-placeholder { background: #354139; }
+.card-art.card-loading { color: transparent; }
 .card-placeholder { width: 100%; aspect-ratio: 2 / 3; display: grid; gap: 4px; place-content: center; text-align: center; color: var(--brass); border: 1px solid #746347; overflow: hidden; }
 .card-placeholder small { font-size: .7rem; line-height: 1.1; }
 .sheet {
@@ -215,6 +217,7 @@ label { display: grid; gap: 5px; }
 .inspector { display: grid; grid-template-columns: minmax(170px, .75fr) minmax(0, 1fr); gap: clamp(14px, 3.2vw, 32px); padding: clamp(14px, 3vw, 29px); }
 .inspect-art { display: grid; justify-items: center; align-content: start; gap: 8px; }
 .inspect-art img { width: 100%; height: auto; max-height: 61dvh; object-fit: contain; }
+.inspect-art .card-loading { aspect-ratio: 2 / 3; }
 .inspect-art .card-placeholder { max-height: 43dvh; }
 .inspect-copy { display: grid; align-content: start; gap: 12px; }
 .traits { color: var(--brass); }
@@ -228,6 +231,18 @@ label { display: grid; gap: 5px; }
 .reader { max-width: 68ch; margin: auto; font-size: clamp(1.08rem, 2vw, 1.29rem); line-height: 1.8; }
 .reader p { white-space: pre-line; }
 .sheet-menu, .sheet-ai, .sheet-chaos, .sheet-log, .sheet-card-actions { width: min(610px, calc(100vw - 28px)); }
+.keyword-list, .ai-pane, .ai-pane form { display: grid; gap: 10px; }
+.keyword-list button[aria-pressed="true"] { border-color: var(--brass); color: var(--brass); }
+.keyword-list p { padding: 8px 10px; border: 1px solid var(--line); }
+.ai-pane { border-top: 1px solid var(--line); padding-top: 12px; }
+.ai-pane summary { padding-block: 10px; cursor: pointer; color: var(--brass); }
+.ai-status, .ai-mirror { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ai-mirror input { width: auto; min-height: auto; }
+.ai-pane textarea { width: 100%; padding: 8px; background: #191d19; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font: inherit; }
+@media (orientation: landscape) and (min-width: 760px) {
+  .sheet-ai { width: min(475px, 42vw); margin-inline: auto 14px; }
+  .sheet-ai::backdrop { background: #0c110f65; }
+}
 .log-list { margin: 0; padding-inline-start: 1.5rem; }
 .log-list li { padding: 7px 0; border-bottom: 1px solid var(--line); }
 @media (orientation: portrait), (max-width: 740px) {

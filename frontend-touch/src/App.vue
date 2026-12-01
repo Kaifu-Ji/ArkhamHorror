@@ -3,9 +3,10 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import campaigns from '../../frontend/src/arkham/data/campaigns.json'
 import campaignNames from '../../frontend/src/locales/zh-cn/campaignNames.json'
 import scenarioNames from '../../frontend/src/locales/zh-cn/scenarioNames.json'
+import { STARTER_DECKS, type StarterDeck } from '../../frontend/src/arkham/data/starterDecks'
 import { api, ApiError, loadToken, messageFor, saveToken } from './api'
 import { cardCode, translatedCard, type CardDefinition } from './cards'
-import { deckUrl, obj, starters, str, tag, type Deck, type DeckList, type Wire } from './wire'
+import { deckUrl, obj, str, tag, type Deck, type Wire } from './wire'
 import GameTable from './GameTable.vue'
 
 const token = ref('')
@@ -23,6 +24,7 @@ const register = ref(false)
 const login = ref({ email: '', password: '', username: '' })
 const joinInput = ref('')
 const deckInput = ref('')
+const desktopUrl = import.meta.env.VITE_LEGACY_URL || (import.meta.env.BASE_URL === '/' ? `${location.protocol}//${location.hostname}:3030` : '/')
 const settings = ref({ campaign: '01', scenario: '01104', useCampaign: true, mode: 'single', difficulty: 'Standard', name: '', deckIds: ['', ''] })
 const scenarioFiles = import.meta.glob<unknown>(['../../frontend/src/arkham/data/*.json', '!../../frontend/src/arkham/data/{campaigns,cycles,narratives,sets}.json'], { eager: true, import: 'default' })
 const scenarios = computed(() => Object.values(scenarioFiles).flatMap((file) => Array.isArray(file)
@@ -89,10 +91,10 @@ async function loadCards() {
     catalog.value = new Map(records.map((record) => [record.code, record]))
   } catch (issue) { catalogError.value = messageFor(issue) }
 }
-async function addDeck(starter?: DeckList) {
+async function addDeck(starter?: StarterDeck) {
   const url = starter ? null : deckUrl(deckInput.value)
-  const list = starter ?? await api<Deck['list'] & { id: string | number }>('arkham/decks/fetch', token.value, 'POST', { url })
-  const id = 'id' in list ? String(list.id) : String(Date.now())
+  const list = starter?.decklist ?? await api<Deck['list'] & { id: string | number }>('arkham/decks/fetch', token.value, 'POST', { url })
+  const id = String(list.id)
   const deck = await api<Deck>('arkham/decks', token.value, 'POST', { deckId: id, deckName: list.name, deckUrl: url, deckList: list, deckOverlay: null })
   decks.value = [...decks.value.filter((existing) => existing.id !== deck.id), deck]
   deckInput.value = ''
@@ -151,12 +153,13 @@ onUnmounted(() => window.removeEventListener('hashchange', readRoute))
           <button class="primary" :disabled="busy">{{ busy ? '请稍候…' : register ? '注册并进入' : '登录' }}</button>
         </form>
         <button class="quiet" type="button" @click="register = !register; error = ''">{{ register ? '已有账号，返回登录' : '没有账号？注册' }}</button>
+        <a :href="desktopUrl">切换到桌面版</a>
       </section>
     </main>
     <main v-else class="lobby">
       <header class="lobby-header">
         <button class="wordmark quiet" @click="section = 'games'"><img src="/seal.svg" alt="">诡镇奇谈 <span>调查桌</span></button>
-        <div class="row"><span class="muted">{{ username }}</span><button class="quiet" @click="logout">退出登录</button></div>
+        <div class="row"><a :href="desktopUrl">桌面版</a><span class="muted">{{ username }}</span><button class="quiet" @click="logout">退出登录</button></div>
       </header>
       <div class="lobby-inner">
         <nav class="tabs" aria-label="大厅" >
@@ -194,7 +197,10 @@ onUnmounted(() => window.removeEventListener('hashchange', readRoute))
         </section>
         <section v-else-if="section === 'decks'" class="form-panel">
           <div class="section-head"><h1>牌组</h1></div>
-          <div class="row"><button v-for="starter in starters" :key="starter.investigator_code" :disabled="busy || decks.some((deck) => deck.name === starter.name)" @click="run(() => addDeck(starter))">添加{{ starter.name }}</button></div>
+          <fieldset>
+            <legend>一键导入预置牌组</legend>
+            <div class="row"><button v-for="starter in STARTER_DECKS" :key="starter.id" :disabled="busy || decks.some((deck) => deck.name === starter.decklist.name)" @click="run(() => addDeck(starter))">{{ translatedCard(catalog, starter.investigatorCode)?.name || starter.investigatorName }}</button></div>
+          </fieldset>
           <form @submit.prevent="run(() => addDeck())">
             <label>ArkhamDB 公开链接或牌组编号<input v-model.trim="deckInput" placeholder="https://arkhamdb.com/decklist/view/…" required></label>
             <button class="primary" :disabled="busy">导入牌组</button>

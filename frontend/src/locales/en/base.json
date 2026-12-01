@@ -337,6 +337,14 @@
     "lastPlayed": "Last played {date}",
     "neverPlayed": "Never played"
   },
+  "starterDecks": {
+    "title": "Starter decks",
+    "description": "Import a ready-to-play 0 XP deck into your collection.",
+    "import": "Import deck",
+    "importing": "Importing…",
+    "imported": "{investigator} starter deck imported.",
+    "importFailed": "Could not import the starter deck. Try again."
+  },
   "deckList": {
     "newDeck": "New Deck",
     "saveToDeckList": "Save to Deck List",

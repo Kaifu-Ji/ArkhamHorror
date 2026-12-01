@@ -56,6 +56,9 @@ compose file yourself.
 For a local Docker LCG install that can switch between password and Google-only
 sign-in, see [local login configuration](./docs/install/local-login.md).
 
+For the local AI stack with the desktop client and iPad touch client on the same
+port, see [本地 Docker + iPad 触屏客户端快速上手](./docs/local-ai-ipad-guide.md).
+
 Later on, [upgrade.sh](./docs/install/updating.md) updates a Docker install or
 a checkout. The prebuilt package updates itself.
 

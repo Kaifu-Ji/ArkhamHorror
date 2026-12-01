@@ -50,6 +50,7 @@ export interface FormattedOption {
     | 'auto_all'
     | 'other';
   rawTag: string;
+  basicProvokingAction?: boolean;
 }
 
 export interface FormattedChoiceQuestion {
@@ -650,6 +651,18 @@ function describeTarget(
   }
 }
 
+function isBasicProvokingAction(msg: RawMessage, investigatorId: string | undefined): boolean {
+  if (!investigatorId) return false;
+  return Boolean(msg.messages?.some((message) => {
+    if (!message || typeof message !== 'object' || !('tag' in message) ||
+        !('contents' in message) || !Array.isArray(message.contents)) return false;
+    const [actor, amountOrDraw, , usesAction] = message.contents;
+    if (actor !== investigatorId) return false;
+    if (message.tag === 'TakeResources') return usesAction === true;
+    return message.tag === 'DrawCards' && amountOrDraw?.cardDrawAction === true;
+  }));
+}
+
 function formatMessageOption(
   msg: RawMessage,
   answerIndex: number,
@@ -865,6 +878,7 @@ function formatMessageOption(
           labelZh: '消耗1行动：从牌库抽1张牌',
           kind: 'action',
           rawTag: msg.tag,
+          basicProvokingAction: isBasicProvokingAction(msg, comp.investigatorId),
         };
       }
       if (comp.tag === 'InvestigatorComponent') {
@@ -879,6 +893,7 @@ function formatMessageOption(
             labelZh: `消耗1行动：${nameZh}获取1点资源`,
             kind: 'action',
             rawTag: msg.tag,
+            basicProvokingAction: isBasicProvokingAction(msg, comp.investigatorId),
           };
         }
         const isDmgHor = tt === 'DamageToken' || tt === 'HorrorToken';

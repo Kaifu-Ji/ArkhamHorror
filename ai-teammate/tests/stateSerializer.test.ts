@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CardDb } from '../src/data/cardDb.js';
+import { formatCoachHints } from '../src/brain/coachRules.js';
+import { formatQuestion } from '../src/translator/choiceFormatter.js';
 import { serializeGameState } from '../src/translator/stateSerializer.js';
 import type { RawGame } from '../src/types/arkham.js';
 
@@ -30,6 +32,7 @@ const testDb = CardDb.fromInMemory(
       code: '01020',
       name: 'Machete',
       real_name: 'Machete',
+      traits: 'Item. Weapon. Melee.',
       cost: 3,
       skill_combat: 1,
       text: '[action] Fight. +1 combat and +1 damage if engaged only with that enemy.',
@@ -228,6 +231,93 @@ function buildSampleGame(): RawGame {
     question: {},
   };
 }
+
+test('coach prepares for the Ghoul Priest only on the active front of Gathering Act 2', () => {
+  const game = buildSampleGame();
+  game.skillTest = null;
+  game.acts = { '01109': { id: '01109', sequence: { tag: 'Sequence', contents: [2, 'A'] } } };
+  const hints = () => serializeGameState(game, 'ai-player', testDb).coachHints;
+  assert.match(hints().find((hint) => hint.id === 'gathering-act-two-prep')?.text ?? '', /ally with horror soak.*before advancing/);
+  assert.doesNotMatch(hints().map((hint) => hint.text).join(' '), /damage-dealing weapon/);
+  const investigator = game.investigators['01001'];
+  game.assets['ally'] = { id: 'ally', cardCode: '01018', slots: ['AllySlot'], sanity: 1 };
+  investigator.assets!.push('ally');
+  assert.equal(hints().length, 0, 'team already has a weapon and horror soak');
+  investigator.assets = [];
+  assert.match(hints().find((hint) => hint.id === 'gathering-act-two-prep')?.text ?? '', /weapon and an ally/);
+  game.acts['01109'].sequence = { tag: 'Sequence', contents: [2, 'B'] };
+  assert.equal(hints().length, 0);
+  game.acts['01109'].sequence = [2, 'A'];
+  game.scenario!.id = '01120';
+  assert.equal(hints().length, 0);
+  game.scenario!.id = '01104';
+  game.inSetup = true;
+  assert.equal(hints().length, 0);
+});
+
+test('coach warns at two sanity and adds the Gathering agenda warning only near its threshold', () => {
+  const game = buildSampleGame();
+  game.skillTest = null;
+  game.leadInvestigatorId = '01001';
+  game.agendas['01105'].sequence = { agendaSequenceStep: 1, agendaSequenceSide: 'A' };
+  const investigator = game.investigators['01001'];
+  investigator.tokens = [['Horror', 1], ['Horror', 2]];
+  const hints = () => serializeGameState(game, 'ai-player', testDb).coachHints.map((hint) => hint.text);
+  assert.ok(hints().some((text) => /Roland Banks has 2 sanity left/.test(text)));
+  assert.ok(hints().some((text) => /Agenda 1 .* its 2 horror could defeat lead investigator Roland Banks/.test(text)));
+  game.agendas['01105'].modifiedDoomThreshold = 4;
+  assert.equal(hints().length, 1);
+  investigator.tokens = { Horror: 2 };
+  assert.equal(hints().length, 0);
+});
+
+test('Hunting Nightgaunt advice needs engagement or the matching evade test, not just a copy on the board', () => {
+  const game = buildSampleGame();
+  const enemy = game.enemies['enemy-1'];
+  enemy.cardCode = '01172';
+  const hasHint = () => serializeGameState(game, 'ai-player', testDb).coachHints.some((hint) => hint.id === 'hunting-nightgaunt-evade');
+  assert.equal(hasHint(), false, 'unrelated combat test');
+  game.skillTest!.action = 'Evade';
+  game.skillTest!.target = { tag: 'EnemyTarget', contents: enemy.id };
+  assert.equal(hasHint(), true);
+  game.skillTest = null;
+  assert.equal(hasHint(), true);
+  enemy.engagedInvestigators = ['01002'];
+  assert.equal(hasHint(), false, 'only the other investigator is engaged');
+});
+
+test('coach warns about a lethal opportunity attack only for a ready engaged enemy and a confirmed provoking action', () => {
+  const game = buildSampleGame();
+  game.skillTest = null;
+  game.investigators['01001'].tokens = { Damage: 8 };
+  const enemy = game.enemies['enemy-1'];
+  const draft = (usesAction: boolean) => formatQuestion({
+    tag: 'PlayerWindowChooseOne',
+    choices: [
+      {
+        tag: 'ComponentLabel',
+        component: { tag: 'InvestigatorComponent', investigatorId: '01001', tokenType: 'ResourceToken' },
+        messages: [{ tag: 'TakeResources', contents: ['01001', 1, { tag: 'ResourceSource' }, usesAction] }],
+      },
+      { tag: 'EndTurnButton' },
+    ],
+  }, game, 'ai-player', testDb);
+  const advice = (usesAction: boolean) => {
+    const question = draft(usesAction);
+    assert.equal(question.kind, 'choice');
+    return formatCoachHints(serializeGameState(game, 'ai-player', testDb).coachHints, question);
+  };
+  assert.match(advice(true), /Ghoul Minion \(1 damage vs 1 health\).*without soak or cancellation/);
+  assert.equal(advice(false), '');
+  enemy.exhausted = true;
+  assert.equal(advice(true), '');
+  enemy.exhausted = false;
+  enemy.modifiers = [{ type: { tag: 'CannotMakeAttacksOfOpportunity' } }];
+  assert.equal(advice(true), '');
+  enemy.modifiers = [];
+  game.investigators['01001'].modifiers = [{ type: { tag: 'ActionDoesNotCauseAttacksOfOpportunity', contents: 'Resource' } }];
+  assert.equal(advice(true), '');
+});
 
 test('StateSerializer uses engine-computed stats, calculates skill test win rate, builds EN->ZH glossary, and detects keywords', () => {
   const result = serializeGameState(buildSampleGame(), 'ai-player', testDb);

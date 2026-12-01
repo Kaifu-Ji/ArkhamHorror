@@ -10,6 +10,10 @@ import type {
 } from '../types/arkham.js';
 import { CardDb, normalizeCardCode } from '../data/cardDb.js';
 import { selectRelevantKeywords, type KeywordRule } from '../data/knowledge.js';
+import { collectCoachHints, type CoachHint } from '../brain/coachRules.js';
+import { toTokenRecord, tokenCount } from './tokens.js';
+
+export { toTokenRecord, tokenCount } from './tokens.js';
 
 export interface SerializedGameState {
   /** English board state + official English card rules + EN->ZH glossary for System 2. */
@@ -19,6 +23,7 @@ export interface SerializedGameState {
   /** Lightweight mapping of active English card/location names -> Chinese UI names. */
   glossaryLines: string[];
   detectedKeywords: KeywordRule[];
+  coachHints: CoachHint[];
   scenarioNameEn: string;
   scenarioNameZh: string;
   aiInvestigatorId: string | null;
@@ -85,29 +90,6 @@ export function unwrapCardContents(card: RawCard): RawCardContents {
     return card.contents as RawCardContents;
   }
   return card as RawCardContents;
-}
-
-export function toTokenRecord(tokens: TokenMap | undefined): Record<string, number> {
-  if (!tokens) return {};
-  if (Array.isArray(tokens)) {
-    const rec: Record<string, number> = {};
-    for (const pair of tokens) {
-      if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number') {
-        rec[pair[0]] = (rec[pair[0]] ?? 0) + pair[1];
-      }
-    }
-    return rec;
-  }
-  return tokens;
-}
-
-export function tokenCount(tokens: TokenMap | undefined, ...keys: string[]): number {
-  const rec = toTokenRecord(tokens);
-  let sum = 0;
-  for (const k of keys) {
-    if (typeof rec[k] === 'number') sum += rec[k];
-  }
-  return sum;
 }
 
 export function investigatorLocationId(inv: RawInvestigator | undefined | null): string | null {
@@ -669,6 +651,7 @@ export function serializeGameState(
     compactStateForL1: compactParts.join('\n'),
     glossaryLines,
     detectedKeywords,
+    coachHints: scenario && aiInv ? collectCoachHints(game, scenario, aiInv, db) : [],
     scenarioNameEn,
     scenarioNameZh,
     aiInvestigatorId: aiInv?.id ?? null,

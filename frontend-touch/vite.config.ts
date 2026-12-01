@@ -1,4 +1,4 @@
-import { createReadStream, readdirSync, statSync } from 'node:fs'
+import { createReadStream, readFileSync, readdirSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { defineConfig, loadEnv } from 'vite'
@@ -11,8 +11,9 @@ export default defineConfig(({ mode }) => {
   const local = env.LOCAL_ZH_CARDS_DIR ?? String.raw`E:\Download\Arkham\ArkhamHorrorLocal-Windows-v20260807\ArkhamHorrorLocal-Windows-v20260807\cards`
   const catalog = resolve(legacy, 'public', 'cards_zh-cn.json')
   const locale = resolve(legacy, 'src', 'locales', 'zh-cn')
-  const localeIndex = JSON.stringify(readdirSync(locale, { recursive: true, encoding: 'utf8' })
-    .map((file) => file.replace(/\\/g, '/')).filter((file) => file.endsWith('.json')))
+  const localeFiles = readdirSync(locale, { recursive: true, encoding: 'utf8' })
+    .map((file) => file.replace(/\\/g, '/')).filter((file) => file.endsWith('.json')).sort()
+  const localeIndex = JSON.stringify(localeFiles)
 
   function localAssets(req: IncomingMessage, res: ServerResponse, next: () => void) {
     const url = (req.url ?? '').split('?')[0]
@@ -64,6 +65,13 @@ export default defineConfig(({ mode }) => {
       name: 'touch-local-assets',
       configureServer(server) { server.middlewares.use(localAssets) },
       configurePreviewServer(server) { server.middlewares.use(localAssets) },
+      generateBundle() {
+        this.emitFile({ type: 'asset', fileName: 'touch-cards.json', source: readFileSync(catalog) })
+        this.emitFile({ type: 'asset', fileName: 'touch-locale-index.json', source: localeIndex })
+        for (const file of localeFiles) {
+          this.emitFile({ type: 'asset', fileName: `touch-locale/${file}`, source: readFileSync(resolve(locale, file)) })
+        }
+      },
     }],
     server: { ...network, fs: { allow: [root, legacy] } },
     preview: network,

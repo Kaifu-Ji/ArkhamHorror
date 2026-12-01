@@ -1,14 +1,7 @@
 # Local Arkham Horror LCG + AI Teammate Docker Compose Stack
 # Zero Haskell compilation: uses official prebuilt halogenandtoast/arkham-horror:latest
-# alongside our Vite-built frontend/dist and the Node 24 ai-teammate service.
-#
-# Quick start:
-#   1. Copy .env.example to .env and fill in your Azure Foundry / DeepSeek / Gemini keys
-#   2. Build frontend once (or after UI edits):  cd frontend && npm ci && npm run build
-#   3. Start stack:  docker compose -f docker-compose.local-ai.yml up -d --build
-#   4. Play on PC:   http://localhost:3080
-#      Play on iPad: http://<YOUR_PC_LAN_IP>:3080  (e.g. http://192.168.50.165:3080)
-#   5. Stop stack:   docker compose -f docker-compose.local-ai.yml down
+# alongside the desktop and touch Vite builds and the Node 24 ai-teammate service.
+# Build and startup instructions: docs/local-ai-ipad-guide.md
 
 name: arkham-local-ai
 
@@ -69,10 +62,28 @@ services:
       CUSTOM_CARD_ART_DIR: /tmp/arkham-custom-art
       REPORT_IMAGE_DIR: /tmp/arkham-reports
     ports:
-      # Bound on 0.0.0.0 so iPad/phone on home Wi-Fi can open http://<LAN_IP>:3080 directly
+      # Desktop at / and iPad/phone at /touch/ share the same LAN origin.
       - "0.0.0.0:${ARKHAM_WEB_PORT:-3080}:3000"
     volumes:
-      - ./frontend/dist:/opt/arkham/src/frontend/dist:ro
+      - type: bind
+        source: ./frontend/dist
+        target: /opt/arkham/src/frontend/dist
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./frontend-touch/dist
+        target: /opt/arkham/src/frontend-touch/touch
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        # With no local card pack, this directory has no AVIFs and the browser uses the CDN.
+        source: ${LOCAL_ZH_CARDS_DIR:-./frontend-touch/public}
+        target: /opt/arkham/local-zh-cards
+        read_only: true
+        bind:
+          create_host_path: false
       - ./nginx.local-ai.conf:/opt/arkham/src/backend/prod.nginxconf:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
@@ -105,6 +116,7 @@ services:
       AI_ACTION_DELAY_MS: ${AI_ACTION_DELAY_MS:-500}
       AI_L0_ACTION_DELAY_MS: ${AI_L0_ACTION_DELAY_MS:-500}
       AI_MIRROR_CHAT_TO_LOG: ${AI_MIRROR_CHAT_TO_LOG:-true}
+      AI_COACH_RULES_ENABLED: ${AI_COACH_RULES_ENABLED:-true}
 
       # System 1 (Microsoft-Decision-1.1 on Azure Foundry)
       SYSTEM1_ENABLED: ${SYSTEM1_ENABLED:-true}
@@ -158,3 +170,5 @@ services:
 
 volumes:
   arkham_local_ai_pgdata:
+    # Keep the original Compose-generated name, independent of the checkout directory.
+    name: ${ARKHAM_PGDATA_VOLUME:-arkham-local-ai_arkham_local_ai_pgdata}

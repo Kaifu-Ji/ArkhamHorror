@@ -2,6 +2,8 @@
 
 独立的 Vue 3 / TypeScript 触屏客户端。适用于 iPad 横竖屏和 iPhone 竖屏，仍使用原版牌局与规则引擎。旧前端、后端和本地卡图包不需要修改。
 
+要与桌面版及 AI 队友一起使用，请按[本地部署指南](../docs/local-ai-ipad-guide.md)启动统一服务，从 `/touch/` 打开调查桌。以下说明用于独立开发。
+
 ```powershell
 cd frontend-touch
 npm ci
@@ -13,12 +15,12 @@ npm run dev
 | 配置 | 默认值与用途 |
 |---|---|
 | `ARKHAM_BACKEND_URL` | `http://localhost:3030`，代理 `/api`（含 WebSocket）。 |
-| `AI_TEAMMATE_URL` | `http://localhost:3100`，代理 `/ai-api`，面板只探测 `/health`。如需使用 AI 版规则服务器，同时设置 `ARKHAM_BACKEND_URL=http://localhost:3080`。 |
+| `AI_TEAMMATE_URL` | `http://localhost:3100`，代理 `/ai-api`（含实时状态流）。如需使用 AI 队友，同时将 `ARKHAM_BACKEND_URL` 指向同一套规则服务器，例如 `http://localhost:3080`。 |
 | `LOCAL_ZH_CARDS_DIR` | 如存在，读取本机 ArkhamHorrorLocal Windows 中文包的 `cards` 目录。设置为空串禁用本地图；缺图依次尝试中文 CDN、英文 CDN。卡包不会被复制或写入。 |
 | `VITE_LEGACY_URL` | 默认是同主机的 `:3030`（本地原版网页）。代理其他规则服务器时，设置为对应原版网页的地址。 |
 
 平时地图独占主区域；点「查看操作」可展开决定区，检定或必答问题会自动展开。底部手牌左右滑动浏览，轻点读牌，长按查看可用操作。有合法出牌或投入检定选项时，向上拖牌会显示放置区；丢到其他区域不提交。大图仍提供可点击的操作。
 
-支持逐步选项、剧情、常规数量分配、补给分配和选牌组；专用战役／场景设置、命运选择、交换数量等仍需在原版网页处理。检定预计成功率仅在引擎提供完整、单次抽取的数值时显示。免费基础牌组按两套基础游戏的可选卡上限组建。
+支持逐步选项、剧情、战役继续、常规数量分配、补给分配和选牌组；专用战役／场景设置、命运选择、交换数量等仍需在原版网页处理。检定预计成功率仅在引擎提供完整、单次抽取的数值时显示。六套预置牌组可在大厅导入，也可在牌局选牌时直接使用。
 
 运行 `npm run tc`、`npm test`、`npm run build`。

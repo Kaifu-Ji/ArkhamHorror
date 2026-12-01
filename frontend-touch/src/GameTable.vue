@@ -4,14 +4,18 @@ import scenarioNames from '../../frontend/src/locales/zh-cn/scenarioNames.json'
 import campaignNames from '../../frontend/src/locales/zh-cn/campaignNames.json'
 import baseLabels from '../../frontend/src/locales/zh-cn/base.json'
 import choiceLabels from '../../frontend/src/locales/zh-cn/label.json'
+import { STARTER_DECKS } from '../../frontend/src/arkham/data/starterDecks'
 import { api, messageFor, openLive } from './api'
 import { cardCode, cardText, refFor, translatedCard, type CardCatalog, type CardRef } from './cards'
 import { boardCard, choiceCard, choiceLabel, findRef, localizedParagraphs, logLine, statLine, titleFor, tokensOf } from './table'
-import { amountAnswer, amountsValid, answer, chaosName, deckAnswer, gameData, gameSession, items, list, num, obj, questionModel, skills, starters, str, tag, type Deck, type Wire } from './wire'
+import { amountAnswer, amountsValid, answer, chaosName, continueCampaign, deckAnswer, gameData, gameSession, items, list, num, obj, questionModel, skills, str, tag, type Deck, type Wire } from './wire'
 import CardArt from './CardArt.vue'
+import AiDrawer from './AiDrawer.vue'
 import TableMap from './TableMap.vue'
 import TrayCard from './TrayCard.vue'
 import { dropZone, type DropZone } from './cardGesture'
+import { cardKeywords } from './glossary'
+import { turnLog } from './turnLog'
 
 const props = defineProps<{ gameId: string; token: string; catalog: CardCatalog; decks: Deck[] }>()
 defineEmits<{ home: [] }>()
@@ -32,7 +36,7 @@ let backdropPressed = false
 const panel = ref<'card' | 'card-actions' | 'read' | 'chaos' | 'log' | 'menu' | 'ai'>('menu')
 const inspected = shallowRef<CardRef>()
 const flipped = ref(false)
-const aiStatus = ref('正在检查队友服务…')
+const keyword = ref('')
 const localeError = ref('')
 const baseLocale = { ...baseLabels, label: choiceLabels }
 const locale = shallowRef<Record<string, unknown>>(baseLocale)
@@ -68,7 +72,7 @@ const unavailableInvestigators = computed(() => [
   ...list(q.value.q.usedInvestigators), ...(q.value.kind === 'ChooseUpgradeDeck' ? [] : investigators.value.map((i) => i.cardCode)),
 ].map((code) => cardCode(str(code))))
 const availableDecks = computed(() => props.decks.filter((deck) => !unavailableInvestigators.value.includes(cardCode(deck.list.investigator_code))))
-const availableStarters = computed(() => q.value.kind === 'ChooseUpgradeDeck' ? [] : starters.filter((deck) => !unavailableInvestigators.value.includes(deck.investigator_code)))
+const availableStarters = computed(() => q.value.kind === 'ChooseUpgradeDeck' ? [] : STARTER_DECKS.filter((deck) => !unavailableInvestigators.value.includes(deck.investigatorCode)))
 const amountQuestion = computed(() => q.value.kind === 'ChooseAmounts' || q.value.kind === 'ChoosePaymentAmounts')
 const isPayment = computed(() => q.value.kind === 'ChoosePaymentAmounts')
 const amountFields = computed(() => list(isPayment.value ? q.value.q.paymentAmountChoices : q.value.q.amountChoices).map(obj))
@@ -136,18 +140,15 @@ const scenarioLabels: Record<string, string> = scenarioNames
 const campaignLabels: Record<string, string> = campaignNames
 const phases: Record<string, string> = { CampaignPhase: '战役准备', InvestigationPhase: '调查阶段', EnemyPhase: '敌人阶段', UpkeepPhase: '维持阶段', MythosPhase: '神话阶段' }
 const title = computed(() => scenarioLabels[cardCode(str(scenario.value.id))] || campaignLabels[str(campaign.value.id)] || str(board.value.name))
-const continuation = computed(() => {
-  const step = scenario.value.campaignStep || campaign.value.step
-  const data = obj(step)
-  return data.tag === 'ContinueCampaignStep' ? obj(data.contents).nextStep : step
-})
+const continuation = computed(() => continueCampaign(board.value))
 const agenda = computed(() => items(board.value.agendas)[0])
 const doomLimit = computed(() => num(agenda.value?.modifiedDoomThreshold) ?? num(agenda.value?.printedDoomThreshold))
 const teamClues = computed(() => investigators.value.reduce((sum, investigator) => sum + (tokensOf(investigator.tokens).Clue ?? 0), 0))
 const round = computed(() => num(board.value.round) ?? num(obj(board.value.history).round))
-const legacyUrl = computed(() => `${(import.meta.env.VITE_LEGACY_URL || `${location.protocol}//${location.hostname}:3030`).replace(/\/$/, '')}/games/${props.gameId}`)
-const inviteUrl = computed(() => new URL(`/#/join/${props.gameId}`, location.origin).href)
-const log = computed(() => [...list(board.value.log).map(logLine), ...additions.value].filter(Boolean).slice(-80).reverse())
+const legacyUrl = computed(() => `${(import.meta.env.VITE_LEGACY_URL || (import.meta.env.BASE_URL === '/' ? `${location.protocol}//${location.hostname}:3030` : location.origin)).replace(/\/$/, '')}/#/games/${props.gameId}`)
+const inviteUrl = computed(() => new URL(`${import.meta.env.BASE_URL}#/join/${props.gameId}`, location.origin).href)
+const transcript = computed(() => turnLog(list(board.value.log), (code) => translatedCard(props.catalog, code)?.name ?? ''))
+const log = computed(() => [...transcript.value.lines, ...additions.value].filter(Boolean).slice(-80).reverse())
 const story = computed(() => localizedParagraphs(q.value.q.flavorText, translate))
 const storyTitle = computed(() => translate(str(obj(q.value.q.flavorText).title)) || '调查记录')
 const choices = computed(() => q.value.choices.map((choice) => ({
@@ -183,7 +184,10 @@ const liveInspected = computed(() => {
 })
 const inspectorCard = computed(() => liveInspected.value && { ...liveInspected.value, back: flipped.value })
 const definition = computed(() => inspectorCard.value ? translatedCard(props.catalog, inspectorCard.value.code) : undefined)
-const inspectorTitle = computed(() => inspectorCard.value ? (flipped.value && definition.value?.back_name || titleFor(inspectorCard.value, props.catalog)) : '')
+const inspectorTitle = computed(() => inspectorCard.value ? (flipped.value && !inspectorCard.value.facedown && definition.value?.back_name || titleFor(inspectorCard.value, props.catalog)) : '')
+const keywords = computed(() => inspectorCard.value?.facedown ? [] : cardKeywords((flipped.value ? definition.value?.back_text : definition.value?.text) ?? ''))
+const keywordDescription = computed(() => keywords.value.find(({ name }) => name === keyword.value)?.description)
+watch([inspected, flipped], () => { keyword.value = '' })
 const inspectorChoices = computed(() => liveInspected.value && !liveInspected.value.facedown ? choices.value.filter((choice) => {
   const card = liveInspected.value!
   return choice.card && (choice.card.id === card.id || (choice.card.id === choice.card.code && choice.card.code === card.code) || choice.card.id === card.entity?.id)
@@ -282,23 +286,11 @@ async function show(next: typeof panel.value) {
   panel.value = next
   await nextTick()
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
-  if (next === 'ai') void checkAi()
 }
 function inspect(card: CardRef) { inspected.value = card; flipped.value = card.back === true; void show('card') }
 function showCardActions(card: CardRef, target?: DropZone) {
   inspected.value = card; flipped.value = card.back === true; actionZone.value = target
   void show('card-actions')
-}
-async function checkAi() {
-  aiStatus.value = '正在检查队友服务…'
-  try {
-    const response = await fetch('/ai-api/health', { signal: AbortSignal.timeout(3000), cache: 'no-store' })
-    if (!response.ok || !response.headers.get('Content-Type')?.includes('json')) throw new Error(`HTTP ${response.status}`)
-    aiStatus.value = '队友服务已连接。此面板暂不发送游戏操作。'
-  } catch (issue) {
-    console.info('AI teammate health unavailable', issue)
-    aiStatus.value = '队友服务暂未连接。你仍然可以继续当前牌局。'
-  }
 }
 function resync() {
   if (loading) return loading
@@ -323,10 +315,12 @@ function receive(message: Wire) {
 async function request(payload: unknown, suffix = '') {
   if (pending.value || !alive) return
   pending.value = true; error.value = ''
-  const version = liveVersion
   try {
     await api(`${path}${suffix}`, props.token, 'PUT', payload)
-    if (liveVersion === version) await resync()
+    // A broadcast during an answer can describe an intermediate state before
+    // the backend parks this seat's next question on the committed snapshot.
+    if (loading) await loading
+    if (alive) await resync()
   } catch (issue) { if (alive) error.value = messageFor(issue) }
   finally { if (alive) pending.value = false }
 }
@@ -405,7 +399,7 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
         <template v-else-if="chooseDeck">
           <p class="muted">选择这位调查员使用的牌组。</p>
           <button v-for="deck in availableDecks" :key="deck.id" :disabled="pending" @click="request(deckAnswer(deck.id, playerId))">{{ deck.name }}</button>
-          <button v-for="starter in availableStarters" :key="starter.investigator_code" class="primary" :disabled="pending" @click="request({ tag: 'DeckListAnswer', deckList: starter, playerId })">使用{{ starter.name }}</button>
+          <button v-for="starter in availableStarters" :key="starter.id" class="primary" :disabled="pending" @click="request({ tag: 'DeckListAnswer', deckList: starter.decklist, playerId })">使用{{ translatedCard(catalog, starter.investigatorCode)?.name || starter.investigatorName }}预置牌组</button>
           <p v-if="!availableDecks.length && !availableStarters.length" class="muted">没有可用牌组。可返回大厅导入。</p>
         </template>
         <form v-else-if="amountQuestion" class="amount-form" @submit.prevent="submitAmounts">
@@ -414,7 +408,10 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
           </label>
           <div class="row"><span class="pill">合计 {{ total }}</span><button class="primary" :disabled="pending || !amountOkay">确认数量</button></div>
         </form>
-        <button v-else-if="q.kind === 'ContinueCampaign' && continuation" class="primary" :disabled="pending" @click="request({ tag: 'CampaignStepAnswer', contents: continuation })">继续战役</button>
+        <template v-else-if="q.kind === 'ContinueCampaign'">
+          <button v-if="continuation" class="primary" :disabled="pending" @click="request({ tag: 'CampaignStepAnswer', contents: continuation })">继续战役</button>
+          <p v-else class="muted" role="status">尚未收到下一战役步骤，请通过牌局菜单重新同步。</p>
+        </template>
         <button v-else-if="q.kind === 'PickScenarioSettings' && cardCode(str(scenario.id)) === '01104'" class="primary" :disabled="pending" @click="request({ tag: 'StandaloneSettingsAnswer', contents: [] })">以默认设置开始场景</button>
         <template v-else-if="q.kind === 'PickSupplies' && choices.length">
           <p>剩余补给点：<strong>{{ q.q.pointsRemaining }}</strong></p>
@@ -477,6 +474,10 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
             <p v-if="definition?.subname || definition?.type_name" class="muted">{{ [definition?.subname, definition?.type_name].filter(Boolean).join(' · ') }}</p>
             <p v-if="!flipped && definition?.traits" class="traits">{{ definition.traits }}</p>
             <div v-if="!inspectorCard.facedown" class="inspect-stats"><span v-for="stat in statLine(inspectorCard)" :key="stat" class="pill">{{ stat }}</span></div>
+            <section v-if="keywords.length" class="keyword-list" aria-label="关键词解释">
+              <div class="row"><button v-for="term in keywords" :key="term.name" :aria-pressed="keyword === term.name" @click="keyword = keyword === term.name ? '' : term.name">{{ term.name }}</button></div>
+              <p v-if="keywordDescription" role="status"><strong>{{ keyword }}：</strong>{{ keywordDescription }}</p>
+            </section>
             <p v-if="!inspectorCard.facedown && (flipped ? definition?.back_text : definition?.text)" class="rules"><template v-for="(part, index) in cardText(flipped ? definition?.back_text : definition?.text)" :key="index"><span v-if="part.label" class="rule-icon" :aria-label="part.label" :title="part.label">{{ part.text }}<small>{{ part.label }}</small></span><template v-else>{{ part.text }}</template></template></p>
             <p v-else class="muted">{{ inspectorCard.facedown ? '此卡尚未公开。' : '这一面没有可用的中文规则文本，请查看卡图。' }}</p>
             <p v-if="!inspectorCard.facedown && (flipped ? definition?.back_flavor : definition?.flavor)" class="flavor">{{ flipped ? definition?.back_flavor : definition?.flavor }}</p>
@@ -503,9 +504,9 @@ onUnmounted(() => { alive = false; stop?.(); document.removeEventListener('visib
           <button v-if="reference" @click="inspect(reference)">查看场景混乱标记参考卡</button>
         </div>
         <div v-else-if="panel === 'log'" class="panel-content"><p v-if="!log.length" class="muted">当前没有日志。</p><ol class="log-list"><li v-for="(line, index) in log" :key="index">{{ line }}</li></ol></div>
-        <div v-else-if="panel === 'ai'" class="panel-content"><p role="status">{{ aiStatus }}</p><button @click="checkAi">重新检查</button></div>
+        <AiDrawer v-else-if="panel === 'ai'" :game-id="gameId" :turns="transcript.sections" />
         <div v-else class="panel-content menu">
-          <a :href="legacyUrl" target="_blank" rel="noopener">在原版网页中打开此局 ↗</a>
+          <a :href="legacyUrl">切换到桌面版</a>
           <button :disabled="pending" @click="resync">重新同步牌局</button>
           <button v-if="redo" :disabled="pending" @click="request(undefined, '/redo')">重做一步</button>
           <label>邀请链接<input :value="inviteUrl" readonly @focus="($event.target as HTMLInputElement).select()"></label><button @click="copyInvite">复制邀请链接</button>

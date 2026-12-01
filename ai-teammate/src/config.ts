@@ -20,6 +20,7 @@ export interface AppConfig {
   actionDelayMs: number;
   l0ActionDelayMs: number;
   mirrorChatToGameLog: boolean;
+  coachRulesEnabled: boolean;
 
   system1: {
     enabled: boolean;
@@ -176,6 +177,7 @@ export function loadConfig(): AppConfig {
     actionDelayMs: parseNum(process.env.AI_ACTION_DELAY_MS, 500),
     l0ActionDelayMs: parseNum(process.env.AI_L0_ACTION_DELAY_MS, 500),
     mirrorChatToGameLog: parseBool(process.env.AI_MIRROR_CHAT_TO_LOG, true),
+    coachRulesEnabled: parseBool(process.env.AI_COACH_RULES_ENABLED, true),
 
     system1: {
       enabled: parseBool(process.env.SYSTEM1_ENABLED, Boolean(foundryEndpoint)),

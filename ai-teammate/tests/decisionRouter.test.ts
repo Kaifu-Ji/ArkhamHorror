@@ -22,6 +22,7 @@ function mockState(overrides: Partial<SerializedGameState> = {}): SerializedGame
     compactStateForL1: 'Scenario: The Gathering | AI: Roland at Study',
     glossaryLines: ['Study = 书房', 'Flashlight = 手电筒'],
     detectedKeywords: [],
+    coachHints: [],
     scenarioNameEn: 'The Gathering',
     scenarioNameZh: '聚集地',
     aiInvestigatorId: '01001',
@@ -121,6 +122,7 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     const cfg = loadConfig();
     cfg.system1.confidenceThreshold = 0.72;
     cfg.system1.escalateNoulThreshold = 0.65;
+    cfg.coachRulesEnabled = true;
     const mem = new TacticalMemoryStore(dir);
     mem.setDeckPlaybook('g1', '罗兰打怪，黛西拿线索');
     const logger = new DecisionLogger(dir);
@@ -139,18 +141,24 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     };
 
     let s2Calls = 0;
+    let l1Prompt = '';
+    let l2Prompt = '';
     const mockS1 = {
       isEnabled: true,
       deploymentName: 'arkham-decision-1-1',
-      evaluateChoice: async () => nextS1,
+      evaluateChoice: async (params: Parameters<SystemOneClient['evaluateChoice']>[0]) => {
+        l1Prompt = params.compactStateEn;
+        return nextS1;
+      },
     } as unknown as SystemOneClient;
 
     const mockS2: System2Client = {
       provider: 'azure-foundry',
       modelName: 'arkham-gpt-6-1-terra',
       isConfigured: true,
-      complete: async (): Promise<System2Response> => {
+      complete: async (messages): Promise<System2Response> => {
         s2Calls++;
+        l2Prompt = messages.find((message) => message.role === 'user')?.content ?? '';
         return {
           text: JSON.stringify({
             choice_index: 1,
@@ -167,20 +175,25 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     };
 
     const router = new DecisionRouter(cfg, mockS1, mockS2, mem, logger);
-    const q = makeChoiceQuestion();
+    const q = makeChoiceQuestion({ category: 'action_turn' });
+    const state = mockState({
+      coachHints: [{ id: 'low-sanity', categories: ['action_turn'], text: 'Roland Banks has 2 sanity left.' }],
+    });
 
     // 1. High confidence -> stays on L1
-    const r1 = await router.decide('g1', 10, mockState(), q, true);
+    const r1 = await router.decide('g1', 10, state, q, true);
     assert.equal(r1.tier, 'L1');
     assert.equal(s2Calls, 0);
     assert.equal(r1.escalationReason, null);
+    assert.match(l1Prompt, /Contextual Coach Advice.*\n- Roland Banks has 2 sanity left/);
 
     // 2. Low confidence -> automatically escalates to L2!
     nextS1 = { ...nextS1, confidence: 0.51, topProbability: 0.55 };
-    const r2 = await router.decide('g1', 11, mockState(), q, true);
+    const r2 = await router.decide('g1', 11, state, q, true);
     assert.equal(r2.tier, 'L2');
     assert.equal(s2Calls, 1);
     assert.match(r2.escalationReason ?? '', /l1_low_confidence/);
+    assert.match(l2Prompt, /Contextual Coach Advice.*\n- Roland Banks has 2 sanity left/);
     assert.deepEqual(r2.answerPayload, {
       tag: 'Answer',
       contents: { choice: 1, playerId: 'p2', questionVersion: 10 },
@@ -192,6 +205,15 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     assert.equal(stats.byTier.L1, 1);
     assert.equal(stats.byTier.L2, 1);
     assert.equal(stats.escalations, 1);
+
+    await router.decide('g1', 12, state, makeChoiceQuestion(), true);
+    assert.equal(l1Prompt, state.compactStateForL1, 'unrelated window omits coach advice');
+    assert.doesNotMatch(l2Prompt, /Contextual Coach Advice/);
+
+    cfg.coachRulesEnabled = false;
+    await router.decide('g1', 13, state, q, true);
+    assert.equal(l1Prompt, state.compactStateForL1, 'disabled coach leaves the L1 prompt unchanged');
+    assert.doesNotMatch(l2Prompt, /Contextual Coach Advice/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

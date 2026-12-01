@@ -67,6 +67,7 @@ export interface RawInvestigator {
   defeated?: boolean;
   resigned?: boolean;
   eliminated?: boolean;
+  form?: { tag: string };
   physicalTrauma?: number;
   mentalTrauma?: number;
   xp?: number;
@@ -116,6 +117,7 @@ export interface RawEnemy {
   printedHealth?: number | null;
   printedEvade?: number | null;
   flipped?: boolean;
+  defeated?: boolean;
   modifiers?: unknown[];
 }
 
@@ -160,7 +162,7 @@ export interface RawAgenda {
 export interface RawAct {
   id: string;
   tokens?: TokenMap;
-  sequence?: [number, string] | { number?: number; side?: string };
+  sequence?: [number, string] | { number?: number; side?: string } | { tag: 'Sequence'; contents: [number, string] };
 }
 
 export interface RawChaosToken {
@@ -245,6 +247,7 @@ export interface RawGame {
   phaseStep?: { tag?: string; contents?: unknown } | string | null;
   inAction?: boolean;
   activeInvestigatorId: string;
+  turnPlayerInvestigatorId?: string | null;
   leadInvestigatorId?: string;
   activePlayerId?: string;
   playerOrder?: string[];

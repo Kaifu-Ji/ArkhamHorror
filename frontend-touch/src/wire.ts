@@ -17,7 +17,26 @@ export function gameData(value: unknown): Wire {
     throw new Error('服务器返回了无法识别的牌局数据。')
   }
   const mode = obj(game.mode)
-  return { ...game, campaign: mode.This, scenario: mode.That }
+  const [campaign, scenario] = list(mode.These)
+  return { ...game, campaign: game.campaign ?? mode.This ?? campaign, scenario: game.scenario ?? mode.That ?? scenario }
+}
+
+export function continueCampaign(game: Wire): Wire | null {
+  function unwrap(step: unknown): Wire | null {
+    const data = obj(step)
+    if (data.tag === 'ContinueCampaignStep') {
+      const next = obj(obj(data.contents).nextStep)
+      return str(next.tag) ? next : null
+    }
+    if (data.tag === 'StandaloneScenarioStep') return unwrap(list(data.contents)[1])
+    return null
+  }
+  const scenario = obj(game.scenario)
+  const campaign = obj(game.campaign)
+  const step = obj(scenario.campaignStep ?? scenario.step)
+  return unwrap(step) ?? unwrap(campaign.step)
+    ?? (['ScenarioStep', 'ScenarioStepWithOptions'].includes(str(step.tag)) ? step : null)
+    ?? (str(obj(campaign.step).tag) ? obj(campaign.step) : null)
 }
 
 export function gameSession(value: unknown) {
@@ -100,10 +119,3 @@ export function deckUrl(input: string): string {
   }
   return `https://arkhamdb.com/api/public/${match[1] || match[2]}/${match[3]}`
 }
-
-export const starters: DeckList[] = [
-  { name: '罗兰·班克斯 · 基础牌组', investigator_code: '01001', investigator_name: 'Roland Banks',
-    slots: { '01016': 2, '01017': 2, '01018': 2, '01019': 2, '01020': 2, '01021': 2, '01022': 2, '01023': 2, '01024': 2, '01025': 2, '01030': 2, '01033': 2, '01035': 2, '01037': 2, '01039': 2, '01006': 1, '01007': 1, '01000': 1 } },
-  { name: '黛西·沃克 · 基础牌组', investigator_code: '01002', investigator_name: 'Daisy Walker',
-    slots: { '01030': 2, '01031': 2, '01032': 2, '01033': 2, '01034': 2, '01035': 2, '01036': 2, '01037': 2, '01039': 2, '01059': 2, '01060': 2, '01064': 2, '01065': 2, '01089': 2, '01090': 2, '01008': 1, '01009': 1, '01000': 1 } },
-]

@@ -16,6 +16,7 @@ import {
 import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
 import { DecisionLogger } from '../memory/decisionLogger.js';
 import { isMeaningfulAction } from '../memory/turnNarrator.js';
+import { formatCoachHints } from './coachRules.js';
 import { evaluateL0Rule } from './l0Rules.js';
 import { SystemOneClient, type SystemOneResult } from './systemOneClient.js';
 import { extractJsonObject, type System2Client } from './systemTwoClient.js';
@@ -164,7 +165,7 @@ export class DecisionRouter {
       try {
         const memCompact = this.memoryStore.formatForPrompt(gameId, true);
         const s1 = await this.system1.evaluateChoice({
-          compactStateEn: state.compactStateForL1,
+          compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
           tacticalMemoryCompact: memCompact,
           promptEn: question.promptEn,
           options: question.options,
@@ -208,6 +209,10 @@ export class DecisionRouter {
     const outcome = await this.decideChoiceWithL2(gameId, state, question, 'system1_disabled');
     this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
     return outcome;
+  }
+
+  private choiceCoachAdvice(state: SerializedGameState, question: FormattedChoiceQuestion): string {
+    return this.config.coachRulesEnabled ? formatCoachHints(state.coachHints, question) : '';
   }
 
   private checkDirectL2Escalation(
@@ -303,6 +308,7 @@ export class DecisionRouter {
 
     const userPrompt = [
       state.summaryEn,
+      this.choiceCoachAdvice(state, question),
       memorySection ? `## Tactical Memory\n${memorySection}` : '',
       question.sourceCardEn ? `## Question Source Card\n${question.sourceCardEn}` : '',
       `## Current Decision Prompt\nCategory: ${question.category} | Prompt: ${question.promptEn}`,

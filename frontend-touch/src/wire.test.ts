@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { amountAnswer, amountsValid, answer, deckAnswer, deckUrl, gameSession, questionModel } from './wire.ts'
+import { amountAnswer, amountsValid, answer, continueCampaign, deckAnswer, deckUrl, gameSession, questionModel } from './wire.ts'
 import { cardImages, cardText, translatedCard } from './cards.ts'
 
 test('resolves Chinese card text for engine and flip IDs and preserves Arkham icons', () => {
@@ -52,4 +52,16 @@ test('decodes an authenticated multiplayer state and normalizes ArkhamDB URLs', 
   assert.equal(deckUrl('https://zh.arkhamdb.com/deck/view/23'), 'https://arkhamdb.com/api/public/deck/23')
   assert.equal(deckUrl('https://arkhamdb.com/decklist/view/23/starter'), 'https://arkhamdb.com/api/public/decklist/23')
   assert.throws(() => deckUrl('https://example.com/deck/view/23'))
+})
+
+test('handles combined campaign and scenario state and prefers the scenario continuation', () => {
+  const next = { tag: 'ScenarioStep', contents: '01104' }
+  const wrapped = { tag: 'ContinueCampaignStep', contents: { nextStep: next } }
+  const campaign = { step: { ...wrapped, contents: { nextStep: { tag: 'EpilogueStep' } } } }
+  const scenario = { campaignStep: { tag: 'StandaloneScenarioStep', contents: ['01104', wrapped] } }
+  const game = gameSession({
+    playerId: 'seat', game: { id: 'game', name: '调查桌', scenarioSteps: 3, question: {}, investigators: {}, mode: { These: [campaign, scenario] } },
+  }).game
+  assert.deepEqual(continueCampaign(game), next)
+  assert.equal(continueCampaign({ scenario: { campaignStep: { tag: 'ContinueCampaignStep' } } }), null)
 })
