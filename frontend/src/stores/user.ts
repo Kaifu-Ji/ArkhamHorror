@@ -54,17 +54,25 @@ export const useUserStore = defineStore("user", () => {
   }
 
   async function setCurrentUser() {
+    if (useSiteSettingsStore().googlePrivateTrial) {
+      await refreshCurrentUser()
+      return
+    }
     if (token.value) {
       setToken(token.value);
       api.defaults.headers.common.Authorization = `Token ${token.value}`;
       try {
-        const whoami = await api.get<User>('whoami')
-        currentUser.value = whoami.data
-        isAdmin.value = whoami.data.admin
+        await refreshCurrentUser()
       } catch (_err) {
         dropLocalSession()
       }
     }
+  }
+
+  async function refreshCurrentUser() {
+    const { data } = await api.get<User>('whoami')
+    currentUser.value = data
+    isAdmin.value = data.admin
   }
 
   async function deleteAccount() {
@@ -78,9 +86,7 @@ export const useUserStore = defineStore("user", () => {
       if (trialSessionChecked) return
       trialSessionChecked = true
       try {
-        const { data } = await api.get<User>('whoami')
-        currentUser.value = data
-        isAdmin.value = data.admin
+        await refreshCurrentUser()
       } catch (error) {
         if (!isAxiosError(error) || ![401, 403].includes(error.response?.status ?? 0)) {
           trialSessionChecked = false

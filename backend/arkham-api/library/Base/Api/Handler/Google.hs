@@ -89,8 +89,8 @@ findOrCreateGoogleAccount identity = runDB do
     [] -> do
       inserted <- rawSql
         "INSERT INTO users (username, email, password_digest, google_subject) \
-        \VALUES (?, ?, '!', ?) ON CONFLICT DO NOTHING RETURNING id"
-        [toPersistValue username, toPersistValue email, toPersistValue subject]
+        \VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id"
+        [toPersistValue username, toPersistValue email, toPersistValue disabledPasswordDigest, toPersistValue subject]
       if null inserted then bySubject else pure inserted
     _ -> pure existing
   traverse (\(Single userId) -> getEntity404 userId) $ headMay rows

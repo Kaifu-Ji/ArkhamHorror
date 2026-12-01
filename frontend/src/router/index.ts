@@ -25,12 +25,14 @@ const router = createRouter({
 router.beforeEach(async (to) => {
   const store = useUserStore()
   await store.loadUserFromStorage()
-  const privateTrial = useSiteSettingsStore().googlePrivateTrial === true
+  const loginMode = useSiteSettingsStore().googlePrivateTrial
+  const privateTrial = loginMode === true
   const signedIn = privateTrial ? Boolean(store.currentUser) : getToken() !== null
 
   const flagged = (flag: 'requiresAuth' | 'requiresAdmin' | 'guest') =>
     to.matched.some((record) => record.meta && record.meta[flag])
 
+  if (loginMode === null && flagged('guest') && to.name !== 'SignIn') return { path: '/sign-in' }
   if (privateTrial && !signedIn && to.name !== 'SignIn') return { path: '/sign-in' }
   if (privateTrial && signedIn && flagged('guest')) return { path: '/' }
 

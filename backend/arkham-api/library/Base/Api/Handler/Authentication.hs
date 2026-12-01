@@ -11,9 +11,8 @@ authenticationToUser Authentication {..} = do
   case muser of
     Nothing -> pure Nothing
     Just entity@(Entity _ user) ->
-      if validatePassword
-        (p $ userPasswordDigest user)
-        (p authenticationPassword)
+      if userPasswordDigest user /= disabledPasswordDigest
+        && validatePassword (p $ userPasswordDigest user) (p authenticationPassword)
         then pure $ Just entity
         else pure Nothing
  where

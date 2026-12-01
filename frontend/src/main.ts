@@ -61,8 +61,15 @@ async function bootstrap() {
   const pinia = createPinia()
   const vfm = createVfm()
   const emitter = mitt()
-  await useSiteSettingsStore(pinia).init().catch((error) => {
+  const siteSettings = useSiteSettingsStore(pinia)
+  await siteSettings.init().catch(async (error) => {
     console.error('Could not load site settings', error)
+    try {
+      const health = await fetch('/health', { signal: AbortSignal.timeout(2000) })
+      siteSettings.applyHealthLoginMode(health)
+    } catch (healthError) {
+      console.error('Could not read the login mode from health', healthError)
+    }
   })
 
   const app = createApp(App).

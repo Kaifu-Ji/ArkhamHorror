@@ -40,6 +40,14 @@ export const useSiteSettingsStore = defineStore("site_settings", {
   },
 
   actions: {
+    applyHealthLoginMode(response: Response) {
+      if (!response.ok || this.googlePrivateTrial !== null) return false
+      const mode = response.headers.get('X-Arkham-Login-Mode')
+      if (mode !== 'google' && mode !== 'password') return false
+      this.googlePrivateTrial = mode === 'google'
+      return true
+    },
+
     async init() {
       const { data } = await api.get<SiteSettings & { maintenance: boolean }>('/site-settings', { timeout: 5000 })
       this.assetHost = data.assetHost ?? baseUrl

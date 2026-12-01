@@ -25,8 +25,15 @@ const health = ref<boolean>(true)
 const timeoutId = ref<ReturnType<typeof setTimeout> | null>(null)
 const checkHealth = async () => {
   try {
-    const response = await fetch("/health")
+    const response = await fetch('/health', { signal: AbortSignal.timeout(2000) })
     health.value = response.ok
+    if (site.applyHealthLoginMode(response) && site.googlePrivateTrial) {
+      await store.loadUserFromStorage()
+      if (store.currentUser) {
+        void router.replace('/')
+        return
+      }
+    }
   } catch {
     health.value = false
   }

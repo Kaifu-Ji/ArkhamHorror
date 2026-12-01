@@ -10,6 +10,9 @@ import Database.Persist.TH
 import Entity
 import Relude
 
+disabledPasswordDigest :: Text
+disabledPasswordDigest = "!"
+
 mkEntity
   $(discoverEntities)
   [persistLowerCase|

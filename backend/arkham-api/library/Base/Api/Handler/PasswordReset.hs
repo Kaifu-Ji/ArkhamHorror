@@ -24,7 +24,8 @@ postApiV1PasswordResetsR :: Handler ()
 postApiV1PasswordResetsR = do
   payload <- requireCheckJsonBody
   resetExpiresAt <- liftIO $ addUTCTime nominalDay <$> getCurrentTime
-  Entity userId _ <- runDB $ getBy404 (UniqueEmail $ resetEmail payload)
+  Entity userId user <- runDB $ getBy404 (UniqueEmail $ resetEmail payload)
+  when (userPasswordDigest user == disabledPasswordDigest) notFound
   token <- runDB $ insert $ PasswordReset userId resetExpiresAt
   sendPasswordResetEmail (resetEmail payload) (UUID.toText $ coerce token)
  where
@@ -55,12 +56,18 @@ putApiV1PasswordResetR resetId = do
         (TE.encodeUtf8 $ resetPassword payload)
   now <- liftIO getCurrentTime
 
-  runDB $ do
+  passwordEnabled <- runDB $ do
     reset <- get404 resetId
-    if now > passwordResetExpiresAt reset
-      then delete resetId
-      else case mdigest of
-        Nothing -> error "could not hash password"
-        Just digest -> do
-          update (passwordResetUserId reset) [UserPasswordDigest =. TE.decodeUtf8 digest]
-          delete resetId
+    user <- get404 (passwordResetUserId reset)
+    if userPasswordDigest user == disabledPasswordDigest
+      then delete resetId >> pure False
+      else do
+        if now > passwordResetExpiresAt reset
+          then delete resetId
+          else case mdigest of
+            Nothing -> error "could not hash password"
+            Just digest -> do
+              update (passwordResetUserId reset) [UserPasswordDigest =. TE.decodeUtf8 digest]
+              delete resetId
+        pure True
+  unless passwordEnabled notFound

@@ -1,0 +1,7 @@
+services:
+  web:
+    image: ${ARKHAM_LOCAL_IMAGE:-arkham-horror:local}
+    env_file:
+      - .env.login.local
+    ports: !override
+      - "127.0.0.1:3000:3000"
