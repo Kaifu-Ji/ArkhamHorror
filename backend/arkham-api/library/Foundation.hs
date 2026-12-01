@@ -540,6 +540,8 @@ requireTrialOrigin trial = do
 
 authorizeApi :: Route App -> Handler AuthResult
 authorizeApi (ApiP api) = case api of
+    ApiAuthGoogleStartR -> notFound
+    ApiAuthGoogleCallbackR -> notFound
     -- The OAuth callback arrives as a browser redirect with no credentials of
     -- its own; what it may do comes from the state it carries.
     ApiAuthArkhamBuildCallbackR -> pure Authorized

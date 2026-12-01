@@ -10,7 +10,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Network.HTTP.Conduit qualified as HTTP
 import Network.HTTP.Types (renderSimpleQuery, status200)
-import Relude hiding ((&))
+import Relude hiding (Identity, (&))
 import Settings (GoogleTrial (..), googleRedirectUri, normalizeGoogleEmail)
 import UnliftIO.Exception (try)
 

@@ -93,4 +93,4 @@ findOrCreateGoogleAccount identity = runDB do
         [toPersistValue username, toPersistValue email, toPersistValue subject]
       if null inserted then bySubject else pure inserted
     _ -> pure existing
-  traverse (getEntity404 . unSingle) $ headMay rows
+  traverse (\(Single userId) -> getEntity404 userId) $ headMay rows
