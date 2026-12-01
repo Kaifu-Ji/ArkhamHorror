@@ -1,0 +1,624 @@
+import type { AppConfig } from '../config.js';
+import type { AnswerPayload } from '../types/arkham.js';
+import type { BrainTier, DecisionLogEntry, TokenUsage } from '../types/ai.js';
+import {
+  PERMANENT_TACTICAL_GUIDE_EN,
+  formatKeywordGlossaryEn,
+} from '../data/knowledge.js';
+import type { SerializedGameState } from '../translator/stateSerializer.js';
+import {
+  computeValidAmountsFallback,
+  validateAmountsSelection,
+  type FormattedAmountsQuestion,
+  type FormattedChoiceQuestion,
+  type FormattedQuestion,
+} from '../translator/choiceFormatter.js';
+import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
+import { DecisionLogger } from '../memory/decisionLogger.js';
+import { isMeaningfulAction } from '../memory/turnNarrator.js';
+import { formatCoachHints } from './coachRules.js';
+import { evaluateL0Rule } from './l0Rules.js';
+import { SystemOneClient, type SystemOneResult } from './systemOneClient.js';
+import { extractJsonObject, type System2Client } from './systemTwoClient.js';
+
+export interface BrainDecisionOutcome {
+  tier: BrainTier;
+  answerPayload: AnswerPayload;
+  selectedLabelZh: string;
+  reasoningZh: string;
+  chatCalloutZh?: string;
+  confidence: number | null;
+  escalationReason: string | null;
+  latencyMs: number;
+  usage: TokenUsage | null;
+  model: string | null;
+}
+
+export interface ChatTurnResult {
+  replyZh: string;
+  agreementAdded: string | null;
+  updatedTurnPlan: string | null;
+  inGameCalloutZh: string | null;
+  latencyMs: number;
+  usage: TokenUsage | null;
+}
+
+export interface DecisionRouterHooks {
+  onActivityChange?: (activity: 'thinking_l1' | 'planning_l2') => void;
+}
+
+export class DecisionRouter {
+  constructor(
+    private readonly config: AppConfig,
+    private readonly system1: SystemOneClient,
+    private readonly system2: System2Client,
+    private readonly memoryStore: TacticalMemoryStore,
+    private readonly decisionLogger: DecisionLogger,
+  ) {}
+
+  get modelsInfo() {
+    return {
+      system1: this.system1.isEnabled ? this.system1.deploymentName : null,
+      system2Provider: this.system2.provider,
+      system2Model: this.system2.modelName,
+    };
+  }
+
+  /**
+   * Generates an opening 2-player deck cooperation playbook once both investigators are known.
+   */
+  async ensureOpeningPlaybook(gameId: string, state: SerializedGameState): Promise<void> {
+    if (!state.aiInvestigatorCode || !state.partnerInvestigatorCode) return;
+    const mem = this.memoryStore.updateIdentity(gameId, {
+      scenarioName: state.scenarioNameZh,
+      aiInvestigatorCode: state.aiInvestigatorCode,
+      aiInvestigatorName: state.aiInvestigatorNameZh,
+      partnerInvestigatorCode: state.partnerInvestigatorCode,
+      partnerInvestigatorName: state.partnerInvestigatorNameZh,
+    });
+    if (mem.deckPlaybook || !this.system2.isConfigured) return;
+
+    try {
+      const res = await this.system2.complete(
+        [
+          {
+            role: 'system',
+            content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nYou are an experienced Arkham Horror LCG cooperative AI teammate. Analyze the 2-player investigator pairing and current scenario, then output valid JSON with concise Chinese text using the Chinese names from the glossary:\n{"scenario_goal_zh": "...", "deck_playbook_zh": "..."}`,
+          },
+          {
+            role: 'user',
+            content: `Generate a concise opening 2-player cooperation playbook (max 160 Chinese characters) and 1-sentence scenario goal.\n\n${state.summaryEn}`,
+          },
+        ],
+        { jsonMode: true, maxTokens: 500 },
+      );
+
+      const parsed = extractJsonObject<{
+        scenario_goal_zh?: string;
+        deck_playbook_zh?: string;
+      }>(res.text);
+      if (parsed.deck_playbook_zh) {
+        this.memoryStore.setDeckPlaybook(gameId, parsed.deck_playbook_zh, parsed.scenario_goal_zh);
+      }
+    } catch (err) {
+      console.warn('[DecisionRouter] Opening playbook generation failed (non-fatal):', err);
+    }
+  }
+
+  /**
+   * Routes a formatted game question through the 3-tier L0 -> L1 -> L2 architecture.
+   */
+  async decide(
+    gameId: string,
+    scenarioSteps: number,
+    state: SerializedGameState,
+    question: FormattedQuestion,
+    autoSubmitted: boolean,
+    hooks?: DecisionRouterHooks,
+  ): Promise<BrainDecisionOutcome> {
+    if (question.kind === 'unsupported' || question.kind === 'deck') {
+      throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
+    }
+
+    // Tier 0: Deterministic rules (0ms)
+    const t0Start = performance.now();
+    const l0 = evaluateL0Rule(question);
+    if (l0) {
+      const outcome: BrainDecisionOutcome = {
+        tier: 'L0',
+        answerPayload: l0.answerPayload,
+        selectedLabelZh: l0.selectedLabelZh,
+        reasoningZh: l0.reasoningZh,
+        confidence: 1,
+        escalationReason: null,
+        latencyMs: Math.round(performance.now() - t0Start),
+        usage: null,
+        model: 'l0-rule',
+      };
+      this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+      return outcome;
+    }
+
+    // Ensure opening playbook once both investigators exist (non-blocking if already cached)
+    await this.ensureOpeningPlaybook(gameId, state);
+
+    // Numeric amount questions go straight to L2 (with strict validation + safe fallback)
+    if (question.kind !== 'choice') {
+      hooks?.onActivityChange?.('planning_l2');
+      const outcome = await this.decideAmountsWithL2(gameId, state, question, 'numeric_amounts_allocation');
+      this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+      return outcome;
+    }
+
+    // Choice questions: determine whether to attempt L1 or go directly to L2
+    const directL2Reason = this.checkDirectL2Escalation(gameId, state, question);
+    if (directL2Reason) {
+      hooks?.onActivityChange?.('planning_l2');
+      const outcome = await this.decideChoiceWithL2(gameId, state, question, directL2Reason);
+      this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+      return outcome;
+    }
+
+    // Tier 1: System 1 (Microsoft-Decision-1.1) with calibrated confidence + noul + risk gate
+    if (this.system1.isEnabled) {
+      hooks?.onActivityChange?.('thinking_l1');
+      try {
+        const memCompact = this.memoryStore.formatForPrompt(gameId, true);
+        const s1 = await this.system1.evaluateChoice({
+          compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
+          tacticalMemoryCompact: memCompact,
+          promptEn: question.promptEn,
+          options: question.options,
+        });
+
+        const escalationReason = this.checkSystem1Escalation(s1);
+        if (!escalationReason) {
+          const chosen =
+            question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex) ?? question.options[0];
+          const outcome: BrainDecisionOutcome = {
+            tier: 'L1',
+            answerPayload: question.buildAnswer(chosen.answerIndex),
+            selectedLabelZh: chosen.labelZh,
+            reasoningZh: `L1 快速决策（置信度 ${Math.round(s1.confidence * 100)}%，风险 ${s1.riskScore.toFixed(1)}/4）：选择「${chosen.labelZh}」。`,
+            confidence: s1.confidence,
+            escalationReason: null,
+            latencyMs: s1.latencyMs,
+            usage: s1.usage,
+            model: s1.model,
+          };
+          this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+          return outcome;
+        }
+
+        // Low confidence / high risk / noul escalation -> Tier 2!
+        hooks?.onActivityChange?.('planning_l2');
+        const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason, s1);
+        this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+        return outcome;
+      } catch (err) {
+        const reason = `L1_error_fallback: ${err instanceof Error ? err.message.slice(0, 100) : String(err)}`;
+        hooks?.onActivityChange?.('planning_l2');
+        const outcome = await this.decideChoiceWithL2(gameId, state, question, reason);
+        this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+        return outcome;
+      }
+    }
+
+    // System 1 disabled -> direct L2
+    hooks?.onActivityChange?.('planning_l2');
+    const outcome = await this.decideChoiceWithL2(gameId, state, question, 'system1_disabled');
+    this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+    return outcome;
+  }
+
+  private choiceCoachAdvice(state: SerializedGameState, question: FormattedChoiceQuestion): string {
+    return this.config.coachRulesEnabled ? formatCoachHints(state.coachHints, question) : '';
+  }
+
+  private checkDirectL2Escalation(
+    gameId: string,
+    state: SerializedGameState,
+    question: FormattedChoiceQuestion,
+  ): string | null {
+    if (!this.system1.isEnabled) return 'system1_disabled';
+    if (question.options.length > 10) return `too_many_options(${question.options.length})`;
+    if (question.category === 'mulligan') return 'opening_mulligan_planning';
+    if (question.category === 'story_read' && question.options.length > 1) return 'scenario_branch_decision';
+    if (question.category === 'encounter_choice') return 'encounter_treachery_choice';
+    if (state.isCrisis) return `crisis_state(${state.crisisReasons.slice(0, 2).join('; ')})`;
+
+    // Start-of-turn 3-action planning via L2 once per turn!
+    const mem = this.memoryStore.getOrCreate(gameId);
+    if (
+      state.isStartOfAiTurn &&
+      question.category === 'action_turn' &&
+      mem.activeTurnPlanRound !== state.roundHint
+    ) {
+      return 'start_of_turn_3_action_planning';
+    }
+
+    // Routine micro-decisions eligible for L1:
+    // fast_window, reaction_window, skill_commit, damage_horror, mid-turn action_turn, general
+    return null;
+  }
+
+  private checkSystem1Escalation(s1: SystemOneResult): string | null {
+    if (s1.confidence < this.config.system1.confidenceThreshold) {
+      return `l1_low_confidence(${s1.confidence.toFixed(2)}<${this.config.system1.confidenceThreshold})`;
+    }
+    if (s1.escalateProbability >= this.config.system1.escalateNoulThreshold) {
+      return `l1_noul_escalate(${s1.escalateProbability.toFixed(2)}>=${this.config.system1.escalateNoulThreshold})`;
+    }
+    if (s1.riskScore >= 2.8) {
+      return `l1_high_risk_score(${s1.riskScore.toFixed(2)})`;
+    }
+    return null;
+  }
+
+  private async decideChoiceWithL2(
+    gameId: string,
+    state: SerializedGameState,
+    question: FormattedChoiceQuestion,
+    escalationReason: string,
+    s1Hint?: SystemOneResult,
+  ): Promise<BrainDecisionOutcome> {
+    if (!this.system2.isConfigured) {
+      // Safe deterministic fallback if no System 2 credentials are configured
+      const fallbackOpt =
+        question.options.find((o) => o.kind === 'pass') ??
+        question.options.find((o) => o.kind === 'start_test') ??
+        question.options[0];
+      return {
+        tier: 'L2',
+        answerPayload: question.buildAnswer(fallbackOpt.answerIndex),
+        selectedLabelZh: fallbackOpt.labelZh,
+        reasoningZh: `未配置 System 2 API 密钥，使用安全兜底选项「${fallbackOpt.labelZh}」。`,
+        confidence: null,
+        escalationReason,
+        latencyMs: 0,
+        usage: null,
+        model: 'fallback-no-s2',
+      };
+    }
+
+    const keywordSection = formatKeywordGlossaryEn(state.detectedKeywords);
+    const memorySection = this.memoryStore.formatForPrompt(gameId, false);
+    const optionLines = question.options
+      .map(
+        (o) =>
+          `[${o.answerIndex}] ${o.labelEn}${o.detailEn ? ` | Rules: ${o.detailEn}` : ''}`,
+      )
+      .join('\n');
+
+    const systemPrompt = [
+      PERMANENT_TACTICAL_GUIDE_EN,
+      keywordSection,
+      `## Output Rules (en_state_zh_chat)
+- Reason carefully in English about Arkham Horror LCG rules, chaos bag math, Attack of Opportunity, action economy, and partner agreements.
+- Output STRICT valid JSON only:
+{
+  "choice_index": <exact integer index in brackets from Legal Options>,
+  "reasoning_zh": "<1-2 concise, natural Chinese sentences explaining WHY to your human teammate, using the Chinese UI card/location names from the glossary>",
+  "turn_plan_zh": "<if this is the start of your Investigation turn or the plan changed, a brief 3-action Chinese plan; otherwise empty string>",
+  "chat_callout_zh": "<optional <=45 char natural Chinese table-talk callout ONLY for notable plays like killing a monster, warning about doom, or acknowledging a directive; otherwise empty string>"
+}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const userPrompt = [
+      state.summaryEn,
+      this.choiceCoachAdvice(state, question),
+      memorySection ? `## Tactical Memory\n${memorySection}` : '',
+      question.sourceCardEn ? `## Question Source Card\n${question.sourceCardEn}` : '',
+      `## Current Decision Prompt\nCategory: ${question.category} | Prompt: ${question.promptEn}`,
+      s1Hint
+        ? `## System 1 Preliminary Signal (escalated because: ${escalationReason})\nSystem 1 leaned toward index ${s1Hint.chosenAnswerIndex} (confidence ${s1Hint.confidence.toFixed(2)}, risk ${s1Hint.riskScore.toFixed(1)}/4). Re-evaluate independently.`
+        : '',
+      `## Legal Options (choose one exact bracketed integer)\n${optionLines}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const res = await this.system2.complete(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      { jsonMode: true },
+    );
+
+    let chosenIndex = question.options[0].answerIndex;
+    let reasoningZh = 'L2 战术规划完成。';
+    let turnPlanZh = '';
+    let chatCalloutZh = '';
+
+    try {
+      const parsed = extractJsonObject<{
+        choice_index?: number;
+        reasoning_zh?: string;
+        turn_plan_zh?: string;
+        chat_callout_zh?: string;
+      }>(res.text);
+
+      if (
+        typeof parsed.choice_index === 'number' &&
+        question.options.some((o) => o.answerIndex === parsed.choice_index)
+      ) {
+        chosenIndex = parsed.choice_index;
+      }
+      if (typeof parsed.reasoning_zh === 'string' && parsed.reasoning_zh.trim()) {
+        reasoningZh = parsed.reasoning_zh.trim();
+      }
+      if (typeof parsed.turn_plan_zh === 'string' && parsed.turn_plan_zh.trim()) {
+        turnPlanZh = parsed.turn_plan_zh.trim();
+      }
+      if (typeof parsed.chat_callout_zh === 'string' && parsed.chat_callout_zh.trim()) {
+        chatCalloutZh = parsed.chat_callout_zh.trim();
+      }
+    } catch (err) {
+      reasoningZh = `L2 响应解析回退，采用默认合法选项（${err instanceof Error ? err.message.slice(0, 60) : 'parse error'}）。`;
+    }
+
+    if (turnPlanZh) {
+      this.memoryStore.setActiveTurnPlan(gameId, turnPlanZh, state.roundHint);
+    }
+
+    const chosenOpt =
+      question.options.find((o) => o.answerIndex === chosenIndex) ?? question.options[0];
+
+    return {
+      tier: 'L2',
+      answerPayload: question.buildAnswer(chosenOpt.answerIndex),
+      selectedLabelZh: chosenOpt.labelZh,
+      reasoningZh,
+      chatCalloutZh: chatCalloutZh || undefined,
+      confidence: s1Hint?.confidence ?? null,
+      escalationReason,
+      latencyMs: res.latencyMs + (s1Hint?.latencyMs ?? 0),
+      usage: combineUsage(s1Hint?.usage ?? null, res.usage),
+      model: res.model,
+    };
+  }
+
+  private async decideAmountsWithL2(
+    gameId: string,
+    state: SerializedGameState,
+    question: FormattedAmountsQuestion,
+    escalationReason: string,
+  ): Promise<BrainDecisionOutcome> {
+    const fallback = computeValidAmountsFallback(question.slots, question.target);
+    if (!this.system2.isConfigured) {
+      if (!fallback) {
+        throw new Error(`No valid fallback allocation for ${question.rawTag}`);
+      }
+      return {
+        tier: 'L2',
+        answerPayload: question.buildAnswer(fallback),
+        selectedLabelZh: '按默认合法分配确认',
+        reasoningZh: '未配置 System 2，使用合法最小分配。',
+        confidence: null,
+        escalationReason,
+        latencyMs: 0,
+        usage: null,
+        model: 'fallback-no-s2',
+      };
+    }
+
+    const slotLines = question.slots
+      .map(
+        (s) =>
+          `- choiceId="${s.choiceId}" | ${s.labelEn} (min=${s.minBound}, max=${s.maxBound})`,
+      )
+      .join('\n');
+
+    const res = await this.system2.complete(
+      [
+        {
+          role: 'system',
+          content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nOutput strict JSON with exact integer allocations obeying every slot's [min, max] and the total constraint:\n{"amounts": {"<choiceId>": <int>, ...}, "reasoning_zh": "<1-2 concise Chinese sentences using Chinese UI card names>"}`,
+        },
+        {
+          role: 'user',
+          content: `${state.summaryEn}\n\n## Amount Allocation Prompt\n${question.promptEn}\nConstraint: ${question.targetDescEn}\nSlots:\n${slotLines}`,
+        },
+      ],
+      { jsonMode: true, maxTokens: 600 },
+    );
+
+    let chosenAmounts = fallback;
+    let reasoningZh = 'L2 完成数量分配。';
+    try {
+      const parsed = extractJsonObject<{
+        amounts?: Record<string, number>;
+        reasoning_zh?: string;
+      }>(res.text);
+      if (parsed.amounts) {
+        const validated = validateAmountsSelection(question.slots, question.target, parsed.amounts);
+        if (validated) chosenAmounts = validated;
+      }
+      if (parsed.reasoning_zh?.trim()) reasoningZh = parsed.reasoning_zh.trim();
+    } catch {
+      // keep fallback
+    }
+
+    if (!chosenAmounts) {
+      throw new Error(`Could not produce a valid allocation for ${question.rawTag}`);
+    }
+
+    const summaryStr = question.slots
+      .map((s) => `${s.labelZh}:${chosenAmounts![s.choiceId]}`)
+      .join('，');
+
+    return {
+      tier: 'L2',
+      answerPayload: question.buildAnswer(chosenAmounts),
+      selectedLabelZh: `分配（${summaryStr}）`,
+      reasoningZh,
+      confidence: null,
+      escalationReason,
+      latencyMs: res.latencyMs,
+      usage: res.usage,
+      model: res.model,
+    };
+  }
+
+  /**
+   * Natural-language Chinese tactical chat & coordination handler.
+   * Updates TacticalMemory with any agreed directive/division of labor.
+   */
+  async handleUserChat(
+    gameId: string,
+    userMessage: string,
+    state: SerializedGameState | null,
+  ): Promise<ChatTurnResult> {
+    this.memoryStore.appendChat(gameId, 'user', userMessage);
+
+    if (!this.system2.isConfigured) {
+      const replyZh = '收到你的指令！目前未配置 System 2 模型密钥，已先记下你的战术安排，配置完成后即可深度讨论。';
+      this.memoryStore.addAgreement(gameId, userMessage.slice(0, 80), userMessage);
+      this.memoryStore.appendChat(gameId, 'assistant', replyZh, { tier: 'L2' });
+      return {
+        replyZh,
+        agreementAdded: userMessage.slice(0, 80),
+        updatedTurnPlan: null,
+        inGameCalloutZh: null,
+        latencyMs: 0,
+        usage: null,
+      };
+    }
+
+    const memorySection = this.memoryStore.formatForPrompt(gameId, false);
+    const keywordSection = state ? formatKeywordGlossaryEn(state.detectedKeywords) : '';
+
+    const systemPrompt = [
+      PERMANENT_TACTICAL_GUIDE_EN,
+      keywordSection,
+      `## Role & Output Rules (en_state_zh_chat)
+You are the human player's cooperative AI teammate in Arkham Horror: The Card Game.
+- Respond like a skilled, friendly, tactical Chinese Arkham LCG partner.
+- Always refer to cards, investigators, enemies, and locations using their Chinese UI names from the Card Name Glossary.
+- If the human teammate gives a tactical directive, coordination plan, or division of labor (e.g., "别管这只怪，帮我闪避，我去拿书房线索"), extract it as a clear, concise Chinese agreement to persist in TacticalMemory.
+- Return STRICT JSON only:
+{
+  "reply_zh": "<natural, concise Chinese tactical reply (2-4 sentences) addressing their message with concrete board facts>",
+  "agreement_zh": "<1 concise Chinese rule/agreement to remember if the user gave a directive or agreed plan; otherwise null>",
+  "updated_turn_plan_zh": "<if your upcoming turn plan should change based on this discussion, write the updated concise Chinese plan; otherwise null>",
+  "in_game_callout_zh": "<optional short <=50 char Chinese summary to mirror into the Arkham game log; otherwise null>"
+}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const userPrompt = [
+      state ? state.summaryEn : '## Game State\nGame is currently in lobby / setup phase.',
+      memorySection ? `## Existing Tactical Memory\n${memorySection}` : '',
+      `## Human Partner's Message (Chinese)\n${userMessage}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const res = await this.system2.complete(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      { jsonMode: true, maxTokens: 900 },
+    );
+
+    let replyZh = '收到！我会按这个思路配合你的行动。';
+    let agreementAdded: string | null = null;
+    let updatedTurnPlan: string | null = null;
+    let inGameCalloutZh: string | null = null;
+
+    try {
+      const parsed = extractJsonObject<{
+        reply_zh?: string;
+        agreement_zh?: string | null;
+        updated_turn_plan_zh?: string | null;
+        in_game_callout_zh?: string | null;
+      }>(res.text);
+      if (parsed.reply_zh?.trim()) replyZh = parsed.reply_zh.trim();
+      if (parsed.agreement_zh && parsed.agreement_zh.trim()) {
+        agreementAdded = parsed.agreement_zh.trim();
+        this.memoryStore.addAgreement(gameId, agreementAdded, userMessage);
+      }
+      if (parsed.updated_turn_plan_zh && parsed.updated_turn_plan_zh.trim()) {
+        updatedTurnPlan = parsed.updated_turn_plan_zh.trim();
+        this.memoryStore.setActiveTurnPlan(gameId, updatedTurnPlan, state?.roundHint ?? 1);
+      }
+      if (parsed.in_game_callout_zh && parsed.in_game_callout_zh.trim()) {
+        inGameCalloutZh = parsed.in_game_callout_zh.trim();
+      }
+    } catch {
+      if (res.text.trim()) replyZh = res.text.trim().slice(0, 400);
+    }
+
+    this.memoryStore.appendChat(gameId, 'assistant', replyZh, {
+      tier: 'L2',
+      mirroredToLog: Boolean(inGameCalloutZh),
+    });
+
+    return {
+      replyZh,
+      agreementAdded,
+      updatedTurnPlan,
+      inGameCalloutZh,
+      latencyMs: res.latencyMs,
+      usage: res.usage,
+    };
+  }
+
+  private recordOutcome(
+    gameId: string,
+    scenarioSteps: number,
+    state: SerializedGameState,
+    question: FormattedQuestion,
+    outcome: BrainDecisionOutcome,
+    autoSubmitted: boolean,
+  ): void {
+    const payload = outcome.answerPayload;
+    const chosenOpt =
+      question.kind === 'choice' && payload.tag === 'Answer'
+        ? question.options.find((o) => o.answerIndex === payload.contents.choice)
+        : undefined;
+    const meaningful = isMeaningfulAction({
+      rawTag: chosenOpt?.rawTag,
+      optionKind: chosenOpt?.kind,
+      category: question.category,
+      labelZh: outcome.selectedLabelZh,
+    });
+    const mem = this.memoryStore.getOrCreate(gameId);
+    if (meaningful || !mem.lastReasoning) {
+      this.memoryStore.recordDecisionReasoning(gameId, outcome.reasoningZh, outcome.tier);
+    }
+    const entry: DecisionLogEntry = {
+      timestamp: new Date().toISOString(),
+      gameId,
+      scenarioSteps,
+      phase: state.phaseEn,
+      questionTag: question.rawTag,
+      questionCategory: question.category,
+      optionCount: question.kind === 'choice' ? question.options.length : question.kind === 'amounts' || question.kind === 'payment_amounts' ? question.slots.length : 0,
+      tier: outcome.tier,
+      selectedSummary: outcome.selectedLabelZh,
+      answerPayload: outcome.answerPayload,
+      latencyMs: outcome.latencyMs,
+      confidence: outcome.confidence,
+      escalationReason: outcome.escalationReason,
+      reasoning: outcome.reasoningZh,
+      usage: outcome.usage,
+      model: outcome.model,
+      autoSubmitted,
+    };
+    this.decisionLogger.log(entry);
+  }
+}
+
+function combineUsage(a: TokenUsage | null, b: TokenUsage | null): TokenUsage | null {
+  if (!a && !b) return null;
+  return {
+    inputTokens: (a?.inputTokens ?? 0) + (b?.inputTokens ?? 0),
+    outputTokens: (a?.outputTokens ?? 0) + (b?.outputTokens ?? 0),
+  };
+}

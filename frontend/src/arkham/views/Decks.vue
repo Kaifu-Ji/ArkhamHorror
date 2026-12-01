@@ -2,7 +2,10 @@
 import { ref, computed } from 'vue'
 import * as Arkham from '@/arkham/types/Deck'
 import Prompt from '@/components/Prompt.vue'
-import { fetchDecks, deleteDeck, syncDeck, deckErrorMessage } from '@/arkham/api'
+import { fetchDecks, deleteDeck, newDeck, syncDeck, deckErrorMessage } from '@/arkham/api'
+import { portraitImage } from '@/arkham/cardImages'
+import { STARTER_DECKS, type StarterDeck } from '@/arkham/data/starterDecks'
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
 import NewDeck from '@/arkham/components/NewDeck.vue';
 import Deck from '@/arkham/components/DeckRow.vue';
 import DeckToolbar from '@/arkham/components/DeckToolbar.vue';
@@ -24,6 +27,7 @@ const allDecks = ref<Arkham.Deck[]>([])
 const deleteId = ref<string | null>(null)
 const toast = useToast()
 const showNewDeck = ref(false)
+const importingStarter = ref<string | null>(null)
 const searchText = ref('')
 const sortBy = ref<Arkham.DeckSort>('name')
 const filterClasses = ref<InvestigatorClass[]>([])
@@ -31,6 +35,22 @@ const filterClasses = ref<InvestigatorClass[]>([])
 async function addDeck(d: Arkham.Deck) {
   allDecks.value.push(d)
   showNewDeck.value = false
+}
+
+async function importStarter(starter: StarterDeck) {
+  if (importingStarter.value !== null) return
+
+  importingStarter.value = starter.id
+  const { decklist, investigatorName } = starter
+  try {
+    const deck = await newDeck(decklist.id, decklist.name, decklist.url, decklist)
+    if (!allDecks.value.some(({ id }) => id === deck.id)) allDecks.value.push(deck)
+    toast.success(t('starterDecks.imported', { investigator: localizedInvestigatorName(investigatorName) }), { timeout: 3000 })
+  } catch (e) {
+    toast.error(deckErrorMessage(e) ?? t('starterDecks.importFailed'), { timeout: 8000 })
+  } finally {
+    importingStarter.value = null
+  }
 }
 
 async function deleteDeckEvent() {
@@ -43,8 +63,10 @@ async function deleteDeckEvent() {
   }
 }
 
-fetchDecks().then(async (response) => {
-  allDecks.value = response
+fetchDecks().then((response) => {
+  // Keep decks saved while the initial request was still in flight.
+  const currentIds = new Set(allDecks.value.map(({ id }) => id))
+  allDecks.value = [...response.filter(({ id }) => !currentIds.has(id)), ...allDecks.value]
 })
 
 const decks = computed(() => {
@@ -83,6 +105,22 @@ async function sync(deck: Arkham.Deck) {
       <div v-if="showNewDeck" class="new-deck-panel">
         <NewDeck always-save @new-deck="addDeck" />
       </div>
+
+      <section class="starter-decks" aria-labelledby="starter-decks-title">
+        <h3 id="starter-decks-title">{{ t('starterDecks.title') }}</h3>
+        <p>{{ t('starterDecks.description') }}</p>
+        <ul class="starter-options">
+          <li v-for="starter in STARTER_DECKS" :key="starter.id">
+            <button type="button" class="starter-option" :disabled="importingStarter !== null" @click="importStarter(starter)">
+              <img :src="portraitImage(starter.investigatorCode)" alt="" />
+              <span class="starter-option-label">
+                <strong>{{ localizedInvestigatorName(starter.investigatorName) }}</strong>
+                <span>{{ t(importingStarter === starter.id ? 'starterDecks.importing' : 'starterDecks.import') }}</span>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </section>
 
       <DeckToolbar
         v-model:search="searchText"
@@ -156,6 +194,79 @@ async function sync(deck: Arkham.Deck) {
   border-radius: 8px;
   padding: 20px;
   margin-bottom: 20px;
+}
+
+.starter-decks {
+  margin: 20px 0;
+  color: var(--title);
+
+  h3 {
+    margin: 0 0 4px;
+    color: var(--text);
+    font-size: 1.15rem;
+  }
+
+  p {
+    margin: 0 0 12px;
+    font-size: 0.9rem;
+  }
+}
+
+.starter-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.starter-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid #494b40;
+  border-radius: 4px;
+  background: #111;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:not(:disabled):hover {
+    border-color: var(--button-1);
+    background: #22251b;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--title);
+    outline-offset: 2px;
+  }
+
+  &:disabled {
+    cursor: wait;
+  }
+
+  img {
+    width: 40px;
+    height: 40px;
+    object-fit: cover;
+    border-radius: 2px;
+  }
+}
+
+.starter-option-label {
+  display: grid;
+  gap: 2px;
+  padding-block: 4px;
+
+  span {
+    color: var(--title);
+    font-size: 0.8rem;
+  }
 }
 
 .toolbar {

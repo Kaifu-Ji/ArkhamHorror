@@ -1,0 +1,245 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type {
+  BrainTier,
+  ChatMessage,
+  RecordedAction,
+  TacticalAgreement,
+  TacticalMemory,
+  TurnSummaryEntry,
+} from '../types/ai.js';
+
+export class TacticalMemoryStore {
+  private readonly dir: string;
+  private cache = new Map<string, TacticalMemory>();
+
+  constructor(dataDir: string) {
+    this.dir = path.join(dataDir, 'memory');
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  private filePath(gameId: string): string {
+    const safe = gameId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return path.join(this.dir, `${safe}.json`);
+  }
+
+  getOrCreate(gameId: string): TacticalMemory {
+    const cached = this.cache.get(gameId);
+    if (cached) return cached;
+
+    const fp = this.filePath(gameId);
+    if (fs.existsSync(fp)) {
+      try {
+        const loaded = JSON.parse(fs.readFileSync(fp, 'utf8')) as TacticalMemory;
+        if (!Array.isArray(loaded.recentActions)) loaded.recentActions = [];
+        if (!Array.isArray(loaded.turnSummaries)) loaded.turnSummaries = [];
+        this.cache.set(gameId, loaded);
+        return loaded;
+      } catch {
+        // Corrupt file falls back to fresh memory
+      }
+    }
+
+    const fresh: TacticalMemory = {
+      gameId,
+      scenarioName: '',
+      aiInvestigatorCode: '',
+      aiInvestigatorName: '',
+      partnerInvestigatorCode: '',
+      partnerInvestigatorName: '',
+      scenarioGoal: '',
+      deckPlaybook: '',
+      activeTurnPlan: '',
+      activeTurnPlanRound: 0,
+      agreements: [],
+      chatHistory: [],
+      recentActions: [],
+      turnSummaries: [],
+      lastReasoning: '',
+      lastTier: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.cache.set(gameId, fresh);
+    this.save(fresh);
+    return fresh;
+  }
+
+  save(memory: TacticalMemory): void {
+    memory.updatedAt = new Date().toISOString();
+    this.cache.set(memory.gameId, memory);
+    const fp = this.filePath(memory.gameId);
+    const tmp = `${fp}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(memory, null, 2), 'utf8');
+    fs.renameSync(tmp, fp);
+  }
+
+  updateIdentity(
+    gameId: string,
+    patch: Partial<
+      Pick<
+        TacticalMemory,
+        | 'scenarioName'
+        | 'aiInvestigatorCode'
+        | 'aiInvestigatorName'
+        | 'partnerInvestigatorCode'
+        | 'partnerInvestigatorName'
+        | 'scenarioGoal'
+      >
+    >,
+  ): TacticalMemory {
+    const mem = this.getOrCreate(gameId);
+    let changed = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v && (mem as unknown as Record<string, unknown>)[k] !== v) {
+        (mem as unknown as Record<string, unknown>)[k] = v;
+        changed = true;
+      }
+    }
+    if (changed) this.save(mem);
+    return mem;
+  }
+
+  setDeckPlaybook(gameId: string, playbook: string, scenarioGoal?: string): TacticalMemory {
+    const mem = this.getOrCreate(gameId);
+    mem.deckPlaybook = playbook.trim();
+    if (scenarioGoal && scenarioGoal.trim()) {
+      mem.scenarioGoal = scenarioGoal.trim();
+    }
+    this.save(mem);
+    return mem;
+  }
+
+  setActiveTurnPlan(gameId: string, plan: string, round: number): TacticalMemory {
+    const mem = this.getOrCreate(gameId);
+    mem.activeTurnPlan = plan.trim();
+    mem.activeTurnPlanRound = round;
+    this.save(mem);
+    return mem;
+  }
+
+  recordDecisionReasoning(gameId: string, reasoning: string, tier: BrainTier): TacticalMemory {
+    const mem = this.getOrCreate(gameId);
+    mem.lastReasoning = reasoning.trim();
+    mem.lastTier = tier;
+    this.save(mem);
+    return mem;
+  }
+
+  addAgreement(gameId: string, summary: string, sourceMessage: string): TacticalAgreement {
+    const mem = this.getOrCreate(gameId);
+    const trimmed = summary.trim();
+    // Deduplicate identical active agreements
+    const existing = mem.agreements.find((a) => a.active && a.summary === trimmed);
+    if (existing) return existing;
+
+    const agreement: TacticalAgreement = {
+      id: crypto.randomUUID(),
+      summary: trimmed,
+      sourceMessage: sourceMessage.trim(),
+      createdAt: new Date().toISOString(),
+      active: true,
+    };
+    mem.agreements.push(agreement);
+    // Keep last 8 active agreements to stay crisp and relevant
+    const active = mem.agreements.filter((a) => a.active);
+    if (active.length > 8) {
+      active[0].active = false;
+    }
+    this.save(mem);
+    return agreement;
+  }
+
+  clearAgreements(gameId: string): void {
+    const mem = this.getOrCreate(gameId);
+    for (const a of mem.agreements) a.active = false;
+    this.save(mem);
+  }
+
+  appendChat(
+    gameId: string,
+    role: ChatMessage['role'],
+    content: string,
+    extras: Partial<Pick<ChatMessage, 'mirroredToLog' | 'tier'>> = {},
+  ): ChatMessage {
+    const mem = this.getOrCreate(gameId);
+    const msg: ChatMessage = {
+      id: crypto.randomUUID(),
+      role,
+      content: content.trim(),
+      timestamp: new Date().toISOString(),
+      ...extras,
+    };
+    mem.chatHistory.push(msg);
+    if (mem.chatHistory.length > 60) {
+      mem.chatHistory = mem.chatHistory.slice(-60);
+    }
+    this.save(mem);
+    return msg;
+  }
+
+  appendRecentAction(gameId: string, action: Omit<RecordedAction, 'id' | 'timestamp'>): RecordedAction {
+    const mem = this.getOrCreate(gameId);
+    const entry: RecordedAction = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...action,
+    };
+    mem.recentActions.push(entry);
+    if (mem.recentActions.length > 40) {
+      mem.recentActions = mem.recentActions.slice(-40);
+    }
+    this.save(mem);
+    return entry;
+  }
+
+  appendTurnSummary(
+    gameId: string,
+    summary: Omit<TurnSummaryEntry, 'id' | 'timestamp'>,
+  ): TurnSummaryEntry {
+    const mem = this.getOrCreate(gameId);
+    const entry: TurnSummaryEntry = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...summary,
+    };
+    mem.turnSummaries.push(entry);
+    if (mem.turnSummaries.length > 20) {
+      mem.turnSummaries = mem.turnSummaries.slice(-20);
+    }
+    this.save(mem);
+    return entry;
+  }
+
+  formatForPrompt(gameId: string, compact = false): string {
+    const mem = this.getOrCreate(gameId);
+    const activeAgreements = mem.agreements.filter((a) => a.active);
+    const parts: string[] = [];
+
+    if (mem.scenarioGoal) parts.push(`剧本目标：${mem.scenarioGoal}`);
+    if (mem.deckPlaybook) {
+      parts.push(
+        compact
+          ? `双人配合定位：${mem.deckPlaybook.slice(0, 180)}`
+          : `【开局双人配合纲要】\n${mem.deckPlaybook}`,
+      );
+    }
+    if (mem.activeTurnPlan) {
+      parts.push(`【本回合行动计划】${mem.activeTurnPlan}`);
+    }
+    if (activeAgreements.length > 0) {
+      parts.push(
+        `【与人类队友的战术约定（高优先级遵守）】\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
+      );
+    }
+    if (!compact && mem.chatHistory.length > 0) {
+      const recentChat = mem.chatHistory
+        .slice(-6)
+        .map((m) => `${m.role === 'user' ? '队友' : m.role === 'assistant' ? '我(AI)' : '系统'}：${m.content}`)
+        .join('\n');
+      parts.push(`【近期对话】\n${recentChat}`);
+    }
+
+    return parts.join('\n');
+  }
+}

@@ -101,6 +101,11 @@ import {
   cardFlightTransitionName,
 } from '@/arkham/cardFlight'
 import { PENDING_DRAWS, pendingDraws, type PendingDraw } from '@/arkham/pendingDraws'
+import {
+  ResultQueueController,
+  shouldIgnoreTargetedOverlay,
+  type QueuedResult,
+} from '@/arkham/resultQueue'
 import { customCardDef, isCustomCardCode } from '@/arkham/customCards'
 import * as Message from '@/arkham/types/Message'
 import type { Phase } from '@/arkham/types/Phase'
@@ -114,6 +119,7 @@ import CardOverlay from '@/arkham/components/CardOverlay.vue'
 import CardView from '@/arkham/components/Card.vue'
 import MultiplayerLobby from '@/arkham/components/MultiplayerLobby.vue'
 import GameLog from '@/arkham/components/GameLog.vue'
+import AiTeammatePanel from '@/arkham/components/AiTeammatePanel.vue'
 import ExportLogDialog from '@/arkham/components/ExportLogDialog.vue'
 import type { LogEntry, LogRow } from '@/arkham/types/GameLog'
 import {
@@ -163,10 +169,10 @@ type ServerResult =
   | { tag: 'GameMessage'; contents: string }
   | { tag: 'GameTarot'; contents: string }
   | { tag: 'GameAchievement'; contents: string }
-  | { tag: 'GameCard'; contents: string }
-  | { tag: 'GameCardOnly'; contents: string }
-  | { tag: 'GameDrewCards'; contents: string }
-  | { tag: 'GameUpdate'; contents: string }
+  | { tag: 'GameCard'; contents?: string; title?: string; card?: unknown }
+  | { tag: 'GameCardOnly'; contents?: string; player?: string; title?: string; card?: unknown }
+  | { tag: 'GameDrewCards'; contents?: string; player?: string; title?: string; cards?: unknown; kind?: string }
+  | { tag: 'GameUpdate'; contents: string; arrivalSeq?: number }
   | { tag: 'PhaseChanged'; contents: Phase }
   | { tag: 'GameShowDiscard'; contents: string }
   | { tag: 'GameShowUnder'; contents: string }
@@ -481,7 +487,7 @@ const playabilityInfo = ref<PlayabilityInfo | null>(null)
 const gameLog = shallowRef<readonly LogEntry[]>(Object.freeze([]))
 const playerId = ref<string | null>(null)
 const ready = ref(false)
-const resultQueue = ref<any>([])
+const resultQueueCtrl = new ResultQueueController()
 const showLog = ref(false)
 const showExportLog = ref(false)
 /* Spectators on this game right now, as the server last said. Zero until the
@@ -505,6 +511,8 @@ const tarotCards = ref<TarotCard[]>([])
 const uiLock = ref<boolean>(false)
 const showSettings = ref(false)
 const showHistory = ref(false)
+const showAiPanel = ref(false)
+const aiHeaderStatus = ref({ available: false, joined: false, activity: 'idle', pending: false })
 const processing = ref(false)
 // The spinner is only worth showing for a wait a player would otherwise wonder
 // about. Most answers round-trip in well under this, so gating it behind a delay
@@ -712,7 +720,7 @@ function flyThenDismiss(cards: Card[], hide: () => void) {
   const settle = () => {
     flyingCardIds.value = new Set()
     flightPlaceholders.value = []
-    uiLock.value = false
+    releaseUiLock()
   }
 
   const release = () => {
@@ -1420,20 +1428,9 @@ const onMessage = (_ws: WebSocket, event: MessageEvent) => {
   oldQuestion.value = null
 }
 
-let qHead = 0
-const qPush = (x: any) => {
-  resultQueue.value.push(x)
-}
-const qPop = () => {
-  if (qHead >= resultQueue.value.length) {
-    resultQueue.value = []
-    qHead = 0
-    return undefined
-  }
-  return resultQueue.value[qHead++]
-}
 let decoding = false
-let pendingUpdate: { payload: string; queued: boolean } | null = null
+let pendingUpdate: { payload: string; arrivalSeq: number } | null = null
+let latestApplySeq = 0
 
 function entitiesMoved(previous: Arkham.Game, current: Arkham.Game) {
   const placementChanged = (
@@ -1449,6 +1446,7 @@ function entitiesMoved(previous: Arkham.Game, current: Arkham.Game) {
 }
 
 function applyGameUpdate(updatedGame: Arkham.Game, locked: boolean) {
+  const myApplySeq = ++latestApplySeq
   const nextGame = locked ? { ...updatedGame, question: {} } : updatedGame
   const previousGame = game.value
   /* Read before the blanking: a draw lives in the question, and the board needs
@@ -1456,6 +1454,7 @@ function applyGameUpdate(updatedGame: Arkham.Game, locked: boolean) {
    * card flying out of the overlay needs a slot laid out to land in. */
   const draws = pendingDraws(updatedGame, playerId.value ?? '')
   const apply = async () => {
+    if (myApplySeq < latestApplySeq) return
     game.value = nextGame
     heldPendingDraws.value = draws
     storyAnswerPending.value = false
@@ -1475,27 +1474,31 @@ function applyGameUpdate(updatedGame: Arkham.Game, locked: boolean) {
   }
 }
 
-/* `queued` says whether the caller already put this update on the replay queue,
- * which it does when the lock was held the moment the update arrived.
- *
- * The distinction matters because the lock is sampled again below, after the
- * decode: an overlay can take it in between -- the draw spotlight does exactly
- * that, from its own decode callback -- and then an update that arrived unlocked,
- * and so was never queued, gets its question blanked with nothing left to restore
- * it. That is a board that cannot be clicked, with no error, until a refetch. So
- * when the lock is found to have been taken meanwhile, the update is queued here
- * instead. */
-function scheduleApplyUpdate(payload: string, queued: boolean) {
+/* Schedules decoding and applying a `GameUpdate` tagged with a monotonic
+ * `arrivalSeq`. If `uiLock` is held when decode finishes, the update is
+ * coalesced onto `resultQueueCtrl` so it replays once unlocked, while the board
+ * behind the overlay still refreshes immediately (with `question: {}`).
+ * If a newer unlocked update has already applied (or an Undo cleared the
+ * generation), stale updates are dropped so they can never rewind state. */
+function scheduleApplyUpdate(payload: string, arrivalSeq: number) {
+  if (resultQueueCtrl.isStaleUpdate(arrivalSeq)) return
   if (decoding) {
-    pendingUpdate = { payload, queued }
+    if (!pendingUpdate || arrivalSeq >= pendingUpdate.arrivalSeq) {
+      pendingUpdate = { payload, arrivalSeq }
+    }
     return
   }
   decoding = true
   Arkham.gameDecoder
     .decodePromise(payload)
     .then((updatedGame) => {
+      if (resultQueueCtrl.isStaleUpdate(arrivalSeq)) return
       const locked = uiLock.value
-      if (locked && !queued) qPush({ tag: 'GameUpdate', contents: payload })
+      if (locked) {
+        resultQueueCtrl.push({ tag: 'GameUpdate', contents: payload, arrivalSeq })
+      } else {
+        resultQueueCtrl.markAppliedUnlocked(arrivalSeq)
+      }
       // Behind a revelation: refresh the board but keep the question hidden so the
       // player can't act until they dismiss it. On unlock the queued GameUpdate is
       // replayed (locked === false) and restores the real question + side effects.
@@ -1548,7 +1551,10 @@ function scheduleApplyUpdate(payload: string, queued: boolean) {
       console.error('Failed to decode game update, refetching', err)
       await fetchGame(props.gameId, props.spectate)
         .then(({ game: refetched }) => {
-          applyGameUpdate(refetched, uiLock.value)
+          const seq = resultQueueCtrl.nextUpdateSeq()
+          const locked = uiLock.value
+          if (!locked) resultQueueCtrl.markAppliedUnlocked(seq)
+          applyGameUpdate(refetched, locked)
           updateGameLog(refetched.log, refetched.scenarioSteps)
         })
         .catch(() => {
@@ -1560,7 +1566,7 @@ function scheduleApplyUpdate(payload: string, queued: boolean) {
       if (pendingUpdate) {
         const p = pendingUpdate
         pendingUpdate = null
-        scheduleApplyUpdate(p.payload, p.queued)
+        scheduleApplyUpdate(p.payload, p.arrivalSeq)
       }
     })
 }
@@ -1752,7 +1758,10 @@ async function resyncGame() {
   resyncing = true
   try {
     const { game: refetched, redoAvailable } = await fetchGame(props.gameId, props.spectate)
-    applyGameUpdate(refetched, uiLock.value)
+    const seq = resultQueueCtrl.nextUpdateSeq()
+    const locked = uiLock.value
+    if (!locked) resultQueueCtrl.markAppliedUnlocked(seq)
+    applyGameUpdate(refetched, locked)
     updateGameLog(refetched.log, refetched.scenarioSteps)
     // Anything published while the socket was down is gone, this included.
     canRedo.value = redoAvailable
@@ -1836,7 +1845,7 @@ const handleResult = (result: ServerResult) => {
        * nothing stalls, which is the right way round for a decoration. */
       if (result.contents.startsWith('smokePuff:')) {
         if (uiLock.value) {
-          qPush(result)
+          resultQueueCtrl.push(result as QueuedResult)
           return
         }
         emitter.emit('arkham:smoke-puff', result.contents.slice('smokePuff:'.length))
@@ -1847,7 +1856,7 @@ const handleResult = (result: ServerResult) => {
         const targetPlayer = result.contents.slice('theSilence:'.length)
         if (!(solo.value === true || targetPlayer === playerId.value)) return
         if (uiLock.value) {
-          qPush(result)
+          resultQueueCtrl.push(result as QueuedResult)
           return
         }
         document.dispatchEvent(new CustomEvent('arkham:clear-card-overlay'))
@@ -1883,7 +1892,7 @@ const handleResult = (result: ServerResult) => {
     case 'GameTarot':
       if (props.spectate) return
       if (uiLock.value) {
-        qPush(result)
+        resultQueueCtrl.push(result as QueuedResult)
         return
       }
 
@@ -1895,7 +1904,7 @@ const handleResult = (result: ServerResult) => {
         })
         .catch((e) => {
           console.error(e)
-          uiLock.value = false
+          releaseUiLock()
         })
       return
 
@@ -1918,7 +1927,7 @@ const handleResult = (result: ServerResult) => {
     case 'GameCard':
       if (props.spectate) return
       if (uiLock.value) {
-        qPush(result)
+        resultQueueCtrl.push(result as QueuedResult)
         return
       }
 
@@ -1930,14 +1939,23 @@ const handleResult = (result: ServerResult) => {
         })
         .catch((e) => {
           console.error(e)
-          uiLock.value = false
+          releaseUiLock()
         })
       return
 
     case 'GameCardOnly':
-      if (props.spectate) return
+      if (
+        shouldIgnoreTargetedOverlay(result, {
+          spectate: props.spectate,
+          solo: solo.value,
+          playerId: playerId.value,
+          drawSpotlight: settings.drawSpotlight,
+        })
+      ) {
+        return
+      }
       if (uiLock.value) {
-        qPush(result)
+        resultQueueCtrl.push(result as QueuedResult)
         return
       }
 
@@ -1947,53 +1965,55 @@ const handleResult = (result: ServerResult) => {
         .then((r) => {
           // if it isn't for us, immediately unlock and continue draining
           if (!(solo.value === true || r.player === playerId.value)) {
-            uiLock.value = false
+            releaseUiLock()
             return
           }
           gameCard.value = r
         })
         .catch((e) => {
           console.error(e)
-          uiLock.value = false
+          releaseUiLock()
         })
       return
     case 'GameDrewCards': {
-      if (props.spectate) return
-      /* The one preference that costs nothing is read BEFORE the lock is taken: a
-       * draw nobody asked to see must not stall this client's queue even for the
-       * length of a decode. */
-      if (settings.drawSpotlight === 'off') return
-      if (uiLock.value) {
-        qPush(result)
+      /* Short-circuit BEFORE touching uiLock when this draw belongs to another
+       * player (e.g. AI teammate) or is filtered out by drawSpotlight settings.
+       * Taking and releasing uiLock in the same microtask batch used to let an
+       * adjacent GameUpdate blank `question: {}` without firing `watch(uiLock)`. */
+      if (
+        shouldIgnoreTargetedOverlay(result, {
+          spectate: props.spectate,
+          solo: solo.value,
+          playerId: playerId.value,
+          drawSpotlight: settings.drawSpotlight,
+        })
+      ) {
         return
       }
-      /* Everything past here takes the lock FIRST and releases it on the paths
-       * that turn out not to open the spotlight, exactly as GameCardOnly does.
-       * Deferring the lock to the decode callback left a window in which this
-       * client looked unlocked while a spotlight was already on its way: another
-       * result popped off the replay queue could take the lock for its own overlay,
-       * and a GameUpdate handled in that window blanked its question against a lock
-       * that was not held when it arrived. */
+      if (uiLock.value) {
+        resultQueueCtrl.push(result as QueuedResult)
+        return
+      }
       uiLock.value = true
       gameDrewCardsDecoder
         .decodePromise(result as any)
         .then((r) => {
           if (!(solo.value === true || r.player === playerId.value)) {
-            uiLock.value = false
+            releaseUiLock()
             return
           }
           if (settings.drawSpotlight === 'upkeep' && r.kind !== 'upkeep') {
-            uiLock.value = false
+            releaseUiLock()
             return
           }
           // Re-takes the lock, and leaves it alone if it has nothing to show.
           if (!showDrawSpotlight({ title: format(r.title), cards: r.cards })) {
-            uiLock.value = false
+            releaseUiLock()
           }
         })
         .catch((e) => {
           console.error(e)
-          uiLock.value = false
+          releaseUiLock()
         })
       return
     }
@@ -2014,28 +2034,58 @@ const handleResult = (result: ServerResult) => {
     case 'GameUpdate': {
       // Flush the latest state onto the board even while a revelation/modal holds
       // the UI lock, so the table behind it reflects the current situation instead
-      // of freezing on the pre-revelation state (issue #4817). Keep it queued so
-      // the pending question is only restored once every revelation is dismissed.
-      const queued = uiLock.value
-      if (queued) qPush(result)
-      scheduleApplyUpdate(result.contents, queued)
+      // of freezing on the pre-revelation state (issue #4817). Keep it coalesced
+      // in the queue so only the newest update replays once unlocked.
+      const arrivalSeq =
+        typeof result.arrivalSeq === 'number'
+          ? result.arrivalSeq
+          : resultQueueCtrl.nextUpdateSeq()
+      if (uiLock.value) {
+        resultQueueCtrl.push({ tag: 'GameUpdate', contents: result.contents, arrivalSeq })
+      }
+      scheduleApplyUpdate(result.contents, arrivalSeq)
       return
     }
   }
 }
 
-watch(uiLock, async () => {
+let drainMicrotaskQueued = false
+
+function drainResultQueue() {
   if (uiLock.value) return
-  // Drain queued revelation/effect results first. Phase notifications start only
-  // after the last blocking result has finished, so they cannot race the overlay.
-  for (;;) {
-    const r = qPop()
-    if (!r) break
-    handleResult(r)
-    if (uiLock.value) break
-  }
+  resultQueueCtrl.drain(
+    () => uiLock.value,
+    (r) => handleResult(r as ServerResult),
+  )
   if (!uiLock.value) void drainPhaseNotificationQueue()
-})
+}
+
+function scheduleDrainResultQueue() {
+  if (drainMicrotaskQueued) return
+  drainMicrotaskQueued = true
+  queueMicrotask(() => {
+    drainMicrotaskQueued = false
+    drainResultQueue()
+  })
+}
+
+function releaseUiLock() {
+  uiLock.value = false
+  scheduleDrainResultQueue()
+}
+
+/* `flush: 'sync'` is load-bearing: Vue's default `flush: 'pre'` coalesces a
+ * same-tick `false -> true -> false` transition and skips the callback, which
+ * left queued `GameUpdate`s undrained with `question: {}` until F5. Using sync
+ * watch + microtask-coalesced drain also covers external writers like
+ * `SmokePuffLayer.vue` that inject and mutate `uiLock` directly. */
+watch(
+  uiLock,
+  (locked) => {
+    if (!locked) scheduleDrainResultQueue()
+  },
+  { flush: 'sync' },
+)
 
 const confirmingUndoScenario = ref(false)
 
@@ -2517,7 +2567,8 @@ async function runUndo(call: (gameId: string) => Promise<void>) {
   processing.value = true
   const oldQuestion = game.value?.question
   if (game.value) setGameQuestion({})
-  resultQueue.value = []
+  resultQueueCtrl.clear()
+  pendingUpdate = null
   gameCard.value = null
   tarotCards.value = []
   /* The scrollback describes history this undo is about to delete, and its rows
@@ -2528,7 +2579,7 @@ async function runUndo(call: (gameId: string) => Promise<void>) {
   loadedOlder.value = Object.freeze([])
   confirmingUndoStep.value = null
   clearDrawSpotlight()
-  uiLock.value = false
+  releaseUiLock()
   try {
     await call(props.gameId)
   } catch (e) {
@@ -3068,7 +3119,7 @@ onMounted(() => {
     }
     ;(window as any).__drawSpotlightClear = () => {
       clearDrawSpotlight()
-      uiLock.value = false
+      releaseUiLock()
     }
   }
   document.addEventListener('mousemove', onMove, { passive: true })
@@ -3485,6 +3536,21 @@ onUnmounted(() => {
           <ExclamationTriangleIcon aria-hidden="true" /> {{ $t('fileBug') }}
         </button>
       </div>
+      <div v-if="!spectate" class="game-bar-item" :class="{ active: showAiPanel }">
+        <button :aria-pressed="showAiPanel" @click="showAiPanel = !showAiPanel">
+          <span
+            class="ai-bar-dot"
+            :class="{
+              'ai-bar-dot--ready': aiHeaderStatus.joined && aiHeaderStatus.activity === 'idle',
+              'ai-bar-dot--thinking': aiHeaderStatus.activity === 'thinking_l1' || aiHeaderStatus.activity === 'planning_l2',
+              'ai-bar-dot--pending': aiHeaderStatus.pending,
+              'ai-bar-dot--warn': aiHeaderStatus.activity === 'paused_unsupported' || aiHeaderStatus.activity === 'error',
+            }"
+            aria-hidden="true"
+          ></span>
+          AI 队友
+        </button>
+      </div>
       <template v-for="item in menuItems" :key="item.id">
         <div v-if="item.nested === null || item.nested === undefined">
           <button @click="item.action">
@@ -3842,10 +3908,47 @@ onUnmounted(() => {
         @close="showExportLog = false"
       />
     </Teleport>
+    <Teleport to="body">
+      <AiTeammatePanel
+        v-if="!spectate && game !== null"
+        :game-id="gameId"
+        :game-state="game.gameState.tag"
+        v-model:open="showAiPanel"
+        @status-change="aiHeaderStatus = $event"
+      />
+    </Teleport>
   </div>
 </template>
 
 <style lang="scss" scoped>
+.ai-bar-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.ai-bar-dot--ready {
+  background: #22c55e;
+}
+
+.ai-bar-dot--thinking {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+}
+
+.ai-bar-dot--pending {
+  background: #818cf8;
+  box-shadow: 0 0 6px rgba(129, 140, 248, 0.85);
+}
+
+.ai-bar-dot--warn {
+  background: #ef4444;
+}
+
 /* Fetching an archive is a download of every step a game ever took, which can
  * take a while, so it gets a standing indicator rather than only a toast. */
 .archive-restoring {

@@ -22,12 +22,14 @@ interface ImageHelper {
 
 const batchSize: number = 1000
 const defaultHelper: ImageHelper = { root: '', digests: new Set(), data: new Map(), loaded: ref(true) }
+const chineseHelper: ImageHelper = { root: 'zh', digests: new Set(), data: new Map(), loaded: ref(false) }
 const imgHelper: Map<string, ImageHelper> = new Map<string, ImageHelper>([
   ['it', { root: 'ita', digests: new Set(), data: new Map(), loaded: ref(false) }],
   ['fr', { root: 'fr', digests: new Set(), data: new Map(), loaded: ref(false) }],
   ['es', { root: 'es', digests: new Set(), data: new Map(), loaded: ref(false) }],
   ['ko', { root: 'ko', digests: new Set(), data: new Map(), loaded: ref(false) }],
-  ['zh', { root: 'zh', digests: new Set(), data: new Map(), loaded: ref(false) }]
+  ['zh', chineseHelper],
+  ['zh-cn', chineseHelper],
 ])
 
 const digestLoaders: Record<string, () => Promise<{ default: string[] }>> = {
@@ -36,6 +38,7 @@ const digestLoaders: Record<string, () => Promise<{ default: string[] }>> = {
   es: () => import('@/digests/es.json'),
   ko: () => import('@/digests/ko.json'),
   zh: () => import('@/digests/zh.json'),
+  'zh-cn': () => import('@/digests/zh.json'),
 }
 
 export async function checkImageExists(language: string = localStorage.getItem('language') || 'en') {

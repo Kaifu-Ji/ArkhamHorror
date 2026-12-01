@@ -12,6 +12,12 @@ import { useReportsStore } from '@/stores/reports'
 const expanded = ref(false);
 const mobileOpen = ref(false);
 const route = useRoute()
+const touchUrl = computed(() => {
+  const base = import.meta.env.VITE_TOUCH_URL
+  if (!base) return ''
+  const id = route.params.gameId
+  return typeof id === 'string' ? `${base}#/games/${encodeURIComponent(id)}` : base
+})
 const router = useRouter()
 const store = useUserStore()
 const currentUser = computed<User | null>(() => store.currentUser)
@@ -79,6 +85,7 @@ async function logout() {
 
     <nav class="main-links">
       <router-link to="/" class="home-link">{{$t('nav.home')}}</router-link>
+      <a v-if="touchUrl" :href="touchUrl" class="nav-link">iPad 调查桌</a>
       <router-link v-if="currentUser" to="/decks" class="nav-link">{{$t('nav.myDecks')}}</router-link>
       <router-link v-if="currentUser" to="/cards" class="nav-link">{{$t('nav.cards')}}</router-link>
       <router-link v-if="currentUser" to="/achievements" class="nav-link">{{$t('nav.achievements')}}</router-link>
@@ -117,6 +124,7 @@ async function logout() {
     </OnClickOutside>
 
     <div v-if="mobileOpen" class="mobile-menu" @click="mobileOpen = false">
+      <a v-if="touchUrl" :href="touchUrl">iPad 调查桌</a>
       <router-link to="/decks">{{$t('nav.myDecks')}}</router-link>
       <router-link to="/cards">{{$t('nav.cards')}}</router-link>
       <router-link to="/achievements">{{$t('nav.achievements')}}</router-link>

@@ -1,0 +1,51 @@
+# 本地 Docker + iPad 触屏客户端快速上手
+
+桌面版 `/` 和 iPad 触屏版 `/touch/` 共用同一套规则服务器、登录和牌局。只需 Docker Compose v2 和 Node.js 24（含 npm），无需编译 Haskell。下列 PowerShell 命令均从仓库根目录执行。
+
+## 1. 配置本地环境
+
+首次部署复制示例；已有 `.env` 时跳过这条命令，不要覆盖现有数据库和 AI 配置：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+- 在 `.env` 中按注释填写所选 AI 提供商的端点、模型和密钥。不要提交 `.env` 或把密钥放进 `VITE_*` 变量；这些变量会打包到浏览器端。
+- 可选：设 `LOCAL_ZH_CARDS_DIR='D:/ArkhamHorrorLocal/cards'`，换成电脑上直接存放 `*.avif` 的现有目录，不需要复制卡图。容器只读挂载；未设置、或单张卡图缺失时，触屏版依次尝试中文 CDN、英文 CDN。使用 Docker Desktop 时，确保 Docker 可访问该磁盘。
+- 升级时保留原来的 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB`。默认沿用名为 `arkham-local-ai_arkham_local_ai_pgdata` 的卷；若旧栈使用了其他卷名，请先确认旧卷的完整名称并设置 `ARKHAM_PGDATA_VOLUME`，避免误启空白数据库。
+
+## 2. 构建并启动
+
+```powershell
+npm --prefix frontend ci
+$env:VITE_TOUCH_URL = '/touch/'
+npm --prefix frontend run build
+Remove-Item Env:VITE_TOUCH_URL
+
+npm --prefix frontend-touch ci
+npm --prefix frontend-touch run build -- --base=/touch/
+
+docker compose --env-file .env -f docker-compose.local-ai.yml config --quiet
+docker compose --env-file .env -f docker-compose.local-ai.yml up -d --build
+docker compose --env-file .env -f docker-compose.local-ai.yml ps
+```
+
+使用 Bash 时，桌面版构建命令写作 `VITE_TOUCH_URL=/touch/ npm --prefix frontend run build`。这是**构建时**配置，单独修改 `.env` 不会更新桌面版入口。两个构建目录均为只读挂载；更新前端后重新运行对应的构建命令。触屏版单独开发仍可在 `frontend-touch` 内运行 `npm run dev`，默认从 `http://localhost:3031/` 的根路径打开。
+
+## 3. 在 iPad 上打开
+
+1. 在电脑浏览器打开 `http://localhost:3080/`（桌面版）或 `http://localhost:3080/touch/`（触屏版）。
+2. 电脑和 iPad 连上同一可信 Wi-Fi。用 `ipconfig` 查电脑当前网卡的 IPv4 地址，例如 `192.168.1.23`，在 iPad Safari 打开 `http://192.168.1.23:3080/touch/`。若访问不到，检查防火墙是否在专用网络允许该端口、Wi-Fi 是否隔离设备，以及 `.env` 是否修改了 `ARKHAM_WEB_PORT`。
+3. 要添加桌面图标，从 Safari 的分享菜单选择「添加到主屏幕」。普通局域网 HTTP 不支持 Service Worker；若要缓存触屏应用外壳，需使用设备信任的 HTTPS（本机 `localhost` 也支持）。即使缓存了外壳，牌局仍需连接服务器。
+
+两端均可在牌组页面一键导入六套 0 XP 预置牌组，包括佐伊；触屏版也可在牌局提示选择牌组时直接使用。体验 AI 协作时，请新建双人联机牌局，在牌桌打开「AI 队友」，选择智能配对后加入；等你选好调查员，它会选择互补搭档。若不需要场景教练建议，可在 `.env` 设置 `AI_COACH_RULES_ENABLED=false` 后重新运行启动命令。
+
+规则 API 和 WebSocket 通过同源 `/api/`，AI 请求和流式响应通过 `/ai-api/`，不必在 iPad 上单独配置地址。可先打开 `/health` 和 `/ai-api/health` 检查两个服务是否响应；AI 健康检查成功不代表模型密钥已验证。普通 HTTP 仅供可信局域网使用，不要把该端口转发到公网。
+
+## 停止与保留数据
+
+```powershell
+docker compose --env-file .env -f docker-compose.local-ai.yml down
+```
+
+普通 `down` 保留数据库卷。不要加 `-v`，也不要删除或清理现有卷；否则可能丢失账号与牌局。

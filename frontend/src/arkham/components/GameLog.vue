@@ -13,9 +13,12 @@
  * See docs/game-log/ for why this beats collapsing everything.
  */
 import { computed, nextTick, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useDbCardStore } from '@/stores/dbCards'
 import GameLogEntry from '@/arkham/components/GameLogEntry.vue'
 import LogGroupBlock from '@/arkham/components/LogGroupBlock.vue'
 import { groupLogEntries, type LogEntry } from '@/arkham/types/GameLog'
+import { buildActionSummarySections } from '@/arkham/logSummary'
 
 const props = withDefaults(
   defineProps<{
@@ -48,6 +51,11 @@ const emit = defineEmits<{
   loadOlder: [beforeSeq: number]
 }>()
 
+const { t, locale } = useI18n()
+const dbCards = useDbCardStore()
+const viewMode = ref<'log' | 'summary'>('log')
+const isZh = computed(() => locale.value.toLowerCase().startsWith('zh'))
+
 /* The compose box. Deliberately plain: a line of text, Enter to send. Anything
    richer belongs in the log entry, not here. */
 const draft = ref('')
@@ -77,6 +85,13 @@ const visible = computed(() => forThisSeat.value)
    list, which is what lets undo delete by step and leave a partially-undone
    block looking right. */
 const items = computed(() => groupLogEntries(visible.value))
+
+/* Concise per-turn / per-phase summary cards built from the same structured
+   log entries so any player (AI co-op, human multiplayer, or solo multi-handed)
+   can immediately see what teammates did without reading every sub-step. */
+const summarySections = computed(() =>
+  buildActionSummarySections(visible.value, { t, dbCards, playerId: props.playerId }),
+)
 
 /* The newest top-level entry that actually has detail to show. An entry with
    no children cannot be the tail -- but it still ends the previous one's turn
@@ -205,8 +220,32 @@ watch(
 
 <template>
   <div class="game-log">
+    <div class="game-log__tabs" role="tablist" :aria-label="isZh ? '日志视图切换' : 'Log view mode'">
+      <button
+        type="button"
+        role="tab"
+        class="game-log__tab"
+        :class="{ active: viewMode === 'log' }"
+        :aria-selected="viewMode === 'log'"
+        @click="viewMode = 'log'"
+      >
+        {{ isZh ? '详细日志' : 'Full Log' }}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="game-log__tab"
+        :class="{ active: viewMode === 'summary' }"
+        :aria-selected="viewMode === 'summary'"
+        @click="viewMode = 'summary'"
+      >
+        {{ isZh ? '行动摘要' : 'Turn Summary' }}
+        <span v-if="summarySections.length" class="game-log__tab-count">{{ summarySections.length }}</span>
+      </button>
+    </div>
+
     <div ref="scroller" class="game-log__scroll" @scroll.passive="onScroll">
-      <ul class="game-log__list">
+      <ul v-if="viewMode === 'log'" class="game-log__list">
         <template v-for="(item, i) in items" :key="item.kind === 'group' ? `g${item.id}` : `e${i}`">
           <GameLogEntry
             v-if="item.kind === 'entry'"
@@ -235,6 +274,38 @@ watch(
           />
         </template>
       </ul>
+
+      <div v-else class="game-log__summary">
+        <p v-if="summarySections.length === 0" class="game-log__summary-empty">
+          {{ isZh ? '暂无可汇总的行动记录。' : 'No actions recorded yet.' }}
+        </p>
+        <section
+          v-for="sec in summarySections"
+          :key="sec.id"
+          class="game-log__summary-card"
+        >
+          <header class="game-log__summary-head">
+            <span class="game-log__summary-title">{{ sec.title }}</span>
+            <span v-if="sec.round" class="game-log__summary-round">
+              {{ isZh ? `第 ${sec.round} 轮` : `Round ${sec.round}` }}
+            </span>
+          </header>
+          <ul class="game-log__summary-items">
+            <li
+              v-for="it in sec.items"
+              :key="it.id"
+              class="game-log__summary-item"
+              :class="[
+                `is-${it.kind.toLowerCase()}`,
+                it.tone ? `tone-${it.tone.toLowerCase()}` : '',
+              ]"
+            >
+              <span class="game-log__summary-text">{{ it.text }}</span>
+              <span v-if="it.detail" class="game-log__summary-detail"> → {{ it.detail }}</span>
+            </li>
+          </ul>
+        </section>
+      </div>
     </div>
 
     <form v-if="canChat" class="game-log__compose" @submit.prevent="send">
@@ -268,6 +339,126 @@ watch(
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.game-log__tabs {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--box-border);
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.game-log__tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9ba5b8;
+  font: inherit;
+  font-size: 0.76em;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.game-log__tab:hover {
+  color: #e6ecf5;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.game-log__tab.active {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.11);
+  border-color: var(--box-border);
+}
+
+.game-log__tab-count {
+  font-size: 0.85em;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #dbe4f0;
+}
+
+.game-log__summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.game-log__summary-empty {
+  color: #8b95a7;
+  font-size: 0.82em;
+  text-align: center;
+  padding: 18px 8px;
+  margin: 0;
+}
+
+.game-log__summary-card {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.game-log__summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.game-log__summary-title {
+  font-size: 0.8em;
+  font-weight: 700;
+  color: #e8edf5;
+}
+
+.game-log__summary-round {
+  font-size: 0.72em;
+  color: #9ba5b8;
+  flex: none;
+}
+
+.game-log__summary-items {
+  list-style: disc;
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.game-log__summary-item {
+  font-size: 0.79em;
+  line-height: 1.4;
+  color: #d6deea;
+}
+
+.game-log__summary-item.is-chat {
+  color: #93c5fd;
+}
+
+.game-log__summary-item.tone-good {
+  color: #86efac;
+}
+
+.game-log__summary-item.tone-bad {
+  color: #fca5a5;
+}
+
+.game-log__summary-detail {
+  color: #9fb0c7;
 }
 
 .game-log__scroll {
