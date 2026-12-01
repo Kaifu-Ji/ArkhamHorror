@@ -70,6 +70,7 @@ import Network.TLS.Extra.Cipher (ciphersuite_strong)
 import Network.Wai (
   Middleware,
   mapResponseHeaders,
+  rawPathInfo,
   requestHeaders,
   requestMethod,
   responseHeaders,
@@ -133,6 +134,7 @@ import Api.Handler.ThirdEdition
 import Base.Api.Handler.Account
 import Base.Api.Handler.Authentication
 import Base.Api.Handler.CurrentUser
+import Base.Api.Handler.Google
 import Base.Api.Handler.Notifications
 import Base.Api.Handler.PasswordReset
 import Base.Api.Handler.Registration
@@ -266,7 +268,10 @@ makeApplication foundation =
 makeMiddleware :: App -> IO Middleware
 makeMiddleware foundation = do
   logWare <- makeLogWare foundation
-  pure $ gzip def . skipWebSocketLogging logWare . handleOptions . addCORSHeaders
+  let apiMiddleware = if isJust (appGoogleTrial $ appSettings foundation)
+        then privateTrialResponses
+        else handleOptions . addCORSHeaders
+  pure $ gzip def . skipWebSocketLogging logWare . apiMiddleware
 
 {- | Don't run the access logger for websocket upgrades. 'mkRequestLogger' logs
 once @sendResponse@ returns, which for a hijacked connection is when the
@@ -276,12 +281,17 @@ enough to bury real requests.
 -}
 skipWebSocketLogging :: Middleware -> Middleware
 skipWebSocketLogging logWare app req sendResponse
-  | isWebSocketUpgrade = app req sendResponse
+  | isWebSocketUpgrade || rawPathInfo req == "/api/auth/google/callback" = app req sendResponse
   | otherwise = logWare app req sendResponse
  where
   isWebSocketUpgrade =
     maybe False ((== "websocket") . foldCase)
       $ lookup "Upgrade" (requestHeaders req)
+
+privateTrialResponses :: Middleware
+privateTrialResponses app req sendResponse =
+  app req $ sendResponse . mapResponseHeaders \headers ->
+    ("Cache-Control", "no-store") : filter ((/= "Cache-Control") . fst) headers
 
 corsResponseHeaders :: ByteString -> [(ByteString, ByteString)]
 corsResponseHeaders origin =

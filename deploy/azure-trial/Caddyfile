@@ -1,0 +1,19 @@
+{$ARKHAM_TRIAL_HOST} {
+	route {
+		@mcp path /mcp*
+		respond @mcp 404
+
+		@uploads path /img/custom /img/custom/* /img/reports /img/reports/*
+		handle @uploads {
+			forward_auth web:3000 {
+				uri /api/v1/google/session
+			}
+			header Cache-Control "no-store"
+			reverse_proxy web:3000 {
+				header_down Cache-Control "no-store"
+			}
+		}
+
+		reverse_proxy web:3000
+	}
+}

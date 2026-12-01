@@ -17,7 +17,7 @@ const store = useUserStore()
 const currentUser = computed<User | null>(() => store.currentUser)
 const { customCardsEnabled } = storeToRefs(useSettings())
 /* Hidden on an invite-only server rather than left to fail on submit. */
-const { inviteOnly } = storeToRefs(useSiteSettingsStore())
+const { inviteOnly, googlePrivateTrial } = storeToRefs(useSiteSettingsStore())
 
 /* The tracker's badge. Polled by the store, which signs on and off with the
  * account -- see stores/reports.ts. */
@@ -106,12 +106,12 @@ async function logout() {
           </button>
           <div v-if="expanded" class="user-dropdown">
             <router-link @click="expanded = false" to="/settings">{{$t('settings')}}</router-link>
-            <a href="#" @click="logout">{{ $t('deckUi.logout') }}</a>
+            <a href="#" @click.prevent="logout">{{ $t('deckUi.logout') }}</a>
           </div>
         </template>
         <template v-else>
           <router-link to="/sign-in">{{ $t('logIn') }}</router-link>
-          <router-link v-if="!inviteOnly" to="/sign-up">{{ $t('register') }}</router-link>
+          <router-link v-if="googlePrivateTrial === false && !inviteOnly" to="/sign-up">{{ $t('register') }}</router-link>
         </template>
       </div>
     </OnClickOutside>

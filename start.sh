@@ -12,7 +12,7 @@ PORT=3002 /opt/arkham/bin/arkham-api &
 # Guarded on the file existing so an image built without mcp/ still boots, and
 # backgrounded like the API so nginx stays the foreground process that keeps the
 # container alive.
-if [ -f /opt/arkham/mcp/arkham-cards/http_server.py ]; then
+if [ "${GOOGLE_PRIVATE_TRIAL:-false}" != "true" ] && [ -f /opt/arkham/mcp/arkham-cards/http_server.py ]; then
   # JWT_SECRET is deliberately removed from its environment. The app container has
   # it (it signs login tokens), and a process holding it can mint a token for any
   # user id -- which is precisely what a multi-tenant server must not be able to

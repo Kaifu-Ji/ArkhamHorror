@@ -2064,7 +2064,7 @@ export const deleteEvent = async (eventId: string): Promise<void> => {
 // Shared by the event socket here and the game socket in views/Game.vue.
 export const buildWebsocketUrl = (path: string, token?: string | null): string => {
   const baseURL = `${window.location.protocol}//${window.location.hostname}${window.location.port ? `:${window.location.port}` : ''}`
-  return `${baseURL}${path}?token=${token}`
+  return `${baseURL}${path}${token ? `?token=${token}` : ''}`
     .replace(/https/, 'wss')
     .replace(/http/, 'ws')
 }

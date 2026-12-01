@@ -37,15 +37,12 @@
 import { ModalsContainer } from 'vue-final-modal'
 import { computed, ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { useSiteSettingsStore } from '@/stores/site_settings'
 import { maintenanceActive, maintenanceMessage } from '@/maintenance'
 import { checkImageExists, installLocalizedImageFallback } from '@/arkham/helpers'
 import { hideAppLoading } from '@/appLoading'
 import { primeWatermark } from '@/arkham/unwatermark'
 import NavBar from '@/components/NavBar.vue'
 import Toasts from '@/components/Toasts.vue'
-
-const settingsStore = useSiteSettingsStore()
 
 /* Vue Router reuses one component instance when only a route param changes, so
  * opening a second game in the same tab kept the first game's `Game.vue` alive
@@ -80,7 +77,6 @@ onMounted(async () => {
    * it off the critical path of the first card someone looks at. */
   primeWatermark()
   installLocalizedImageFallback()
-  await settingsStore.init()
   avifSupported.value = await checkAvifSupport();
   await checkImageExists()
   /* Maintenance and the unsupported-browser notice render INSTEAD of the router

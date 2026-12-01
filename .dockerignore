@@ -3,6 +3,9 @@
 **/.stack-work-devel
 **/yesod-devel
 **/.git
+.env
+.env.*.local
+**/postgres_password.txt
 **/*.hi
 **/*.o
 **/*.dyn_hi

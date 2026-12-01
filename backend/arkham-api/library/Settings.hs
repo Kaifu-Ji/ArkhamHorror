@@ -16,6 +16,8 @@ import Data.Aeson
   (FromJSON(..), Result(..), Value, fromJSON, withObject, (.!=), (.:), (.:?))
 import Data.ByteString.Char8 qualified as BS8
 import Data.FileEmbed (embedFile)
+import Data.Char (isSpace)
+import Data.Set qualified as Set
 import Data.String.Conversions.Monomorphic (toStrictByteString)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime)
@@ -29,6 +31,7 @@ import URI.ByteString
   ( Authority(..)
   , Host(..)
   , Port(..)
+  , Query(..)
   , Scheme(..)
   , URIRef(..)
   , UserInfo(..)
@@ -63,6 +66,35 @@ fromDatabaseUrl size url = do
 -- | Runtime settings to configure this application. These settings can be
 -- loaded from various sources: defaults, environment variables, config files,
 -- theoretically even a database.
+data GoogleTrial = GoogleTrial
+    { googleOrigin :: Text
+    , googleClientId :: Text
+    , googleClientSecret :: Text
+    , googleSessionSecret :: Text
+    , googleAllowedEmails :: Set Text
+    }
+
+googleRedirectUri :: GoogleTrial -> Text
+googleRedirectUri trial = googleOrigin trial <> "/api/auth/google/callback"
+
+normalizeGoogleEmail :: Text -> Text
+normalizeGoogleEmail = T.toLower . T.strip
+
+validGoogleOrigin :: Text -> Bool
+validGoogleOrigin origin = case parseURI strictURIParserOptions (encodeUtf8 origin) of
+    Right uri
+        | Just auth <- uriAuthority uri ->
+            isNothing (authorityUserInfo auth)
+                && not (BS8.null $ hostBS $ authorityHost auth)
+                && BS8.null (uriPath uri)
+                && uriQuery uri == Query []
+                && isNothing (uriFragment uri)
+                && not (T.any (`elem` ['?', '#']) origin)
+                && ( schemeBS (uriScheme uri) == "https"
+                    || (schemeBS (uriScheme uri) == "http" && hostBS (authorityHost auth) == "localhost")
+                   )
+    _ -> False
+
 data AppSettings = AppSettings
     { appDatabaseConf           :: PostgresConf
     -- ^ Configuration settings for accessing the database.
@@ -86,6 +118,7 @@ data AppSettings = AppSettings
     , appSkipCombining          :: Bool
     -- ^ Perform no stylesheet/script combining
     , appJwtSecret :: Text
+    , appGoogleTrial :: Maybe GoogleTrial
     , appRedisConnectionInfo :: Maybe Text
     -- ^ Redis Connection Info
     , appMailtrapApiToken :: Token
@@ -232,6 +265,25 @@ instance FromJSON AppSettings where
         appReloadTemplates        <- o .:? "reload-templates" .!= dev
         appSkipCombining          <- o .:? "skip-combining"   .!= dev
         appJwtSecret <- o .: "jwt-secret"
+        googleTrialEnabled <- o .:? "google-private-trial" .!= False
+        appGoogleTrial <- if not googleTrialEnabled then pure Nothing else do
+            let required key env =
+                    maybe (fail $ env <> " is required in private Google trial mode") pure
+                        . nonEmpty' =<< o .:? key
+            googleOrigin <- required "google-oauth-origin" "GOOGLE_OAUTH_ORIGIN"
+            unless (validGoogleOrigin googleOrigin) $
+                fail "GOOGLE_OAUTH_ORIGIN must be an HTTPS origin (or http://localhost) without a path"
+            googleClientId <- required "google-oauth-client-id" "GOOGLE_OAUTH_CLIENT_ID"
+            googleClientSecret <- required "google-oauth-client-secret" "GOOGLE_OAUTH_CLIENT_SECRET"
+            googleSessionSecret <- required "google-session-secret" "GOOGLE_SESSION_SECRET"
+            unless (T.length googleSessionSecret >= 43 && googleSessionSecret /= appJwtSecret) $
+                fail "GOOGLE_SESSION_SECRET must be a separate random secret of at least 43 characters"
+            emails <- map normalizeGoogleEmail . T.splitOn ","
+                <$> required "google-allowed-emails" "GOOGLE_ALLOWED_EMAILS"
+            unless (all validEmail emails) $
+                fail "GOOGLE_ALLOWED_EMAILS must be a comma-separated list of exact email addresses"
+            let googleAllowedEmails = Set.fromList emails
+            pure $ Just GoogleTrial {..}
         appRedisConnectionInfo <- o .:? "redis-conn"
         appMailtrapApiToken <- o .: "mailtrap-api-token"
         appBugsnagApiKey <- o .: "bugsnag-api-token"
@@ -278,6 +330,10 @@ instance FromJSON AppSettings where
         appInviteOnlyDormantFrom <- o .:? "invite-only-dormant-from"
         appWebsocketCompression <- o .:? "websocket-compression" .!= True
         pure AppSettings {..}
+      where
+        validEmail email = case T.splitOn "@" email of
+            [local, domain] -> not (T.null local || T.null domain || T.any (\c -> isSpace c || c == '*') email)
+            _ -> False
 
 nonEmpty' :: Maybe Text -> Maybe Text
 nonEmpty' = (>>= \t -> if T.null (T.strip t) then Nothing else Just (T.strip t))

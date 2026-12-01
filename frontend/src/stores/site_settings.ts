@@ -4,12 +4,9 @@ import { setMaintenance } from '@/maintenance';
 
 export interface SiteSettings {
   assetHost: string
-  /* The server is closed to new accounts (INVITE_ONLY). Starts false because
-   * /site-settings is fetched after mount: the sign-up link is shown until the
-   * server says otherwise, and POST /register refuses regardless, so the worst
-   * case is a link that disappears a moment later rather than a form that
-   * silently fails. */
+  // The server is closed to new accounts (INVITE_ONLY or private trial).
   inviteOnly: boolean
+  googlePrivateTrial: boolean | null
   /* The community Discord invite, or null where the deployment has not set one
    * -- development and the offline package, by default. A deployment's own link
    * rather than anything about the game, so it is configuration the server
@@ -31,6 +28,7 @@ export const useSiteSettingsStore = defineStore("site_settings", {
   state: () => ({
     assetHost: baseUrl,
     inviteOnly: false,
+    googlePrivateTrial: null,
     discordInviteUrl: null,
     thirdEditionUrl: null,
   } as SiteSettings),
@@ -42,30 +40,23 @@ export const useSiteSettingsStore = defineStore("site_settings", {
   },
 
   actions: {
+    applyHealthLoginMode(response: Response) {
+      if (!response.ok || this.googlePrivateTrial !== null) return false
+      const mode = response.headers.get('X-Arkham-Login-Mode')
+      if (mode !== 'google' && mode !== 'password') return false
+      this.googlePrivateTrial = mode === 'google'
+      return true
+    },
+
     async init() {
-      //const assetHost = localStorage.getItem('asset-host');
-      // if (assetHost !== null && assetHost !== undefined) {
-      //   this.assetHost = assetHost
-      // } else {
-        const result = await api.get('/site-settings')
-        if (result.status === 200) {
-          this.assetHost = result.data.assetHost ?? baseUrl
-          this.inviteOnly = result.data.inviteOnly === true
-          this.discordInviteUrl = result.data.discordInviteUrl ?? null
-          this.thirdEditionUrl = result.data.thirdEditionUrl ?? null
-          // This endpoint stays open during a maintenance window (it reads no
-          // database), so it is how a cold load learns the site is down --
-          // the 503 interceptor only fires on calls that were refused.
-          setMaintenance(result.data.maintenance === true)
-          //localStorage.setItem('asset-host', this.assetHost)
-        } else {
-          this.assetHost = baseUrl
-          this.inviteOnly = false
-          this.discordInviteUrl = null
-          this.thirdEditionUrl = null
-          //localStorage.setItem('asset-host', baseUrl)
-        }
-      //}
+      const { data } = await api.get<SiteSettings & { maintenance: boolean }>('/site-settings', { timeout: 5000 })
+      this.assetHost = data.assetHost ?? baseUrl
+      this.inviteOnly = data.inviteOnly === true
+      this.googlePrivateTrial = data.googlePrivateTrial === true
+      this.discordInviteUrl = data.discordInviteUrl ?? null
+      this.thirdEditionUrl = data.thirdEditionUrl ?? null
+      // This endpoint stays open during maintenance, so a cold load sees it.
+      setMaintenance(data.maintenance === true)
     }
   }
 })

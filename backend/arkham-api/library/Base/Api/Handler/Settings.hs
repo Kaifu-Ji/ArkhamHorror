@@ -34,6 +34,7 @@ data SiteSettings = SiteSettings
   the client can drop the sign-up link and say registration is closed rather
   than offering a form that 'Base.Api.Handler.Registration' will refuse.
   -}
+  , googlePrivateTrial :: Bool
   , discordInviteUrl :: Maybe Text
   {- ^ The community Discord invite ('Settings.appDiscordInviteUrl'), or
   Nothing where a deployment has not set one, in which case the client leaves
@@ -47,11 +48,12 @@ data SiteSettings = SiteSettings
   }
 
 instance ToJSON SiteSettings where
-  toJSON SiteSettings {assetHost, maintenance, inviteOnly, discordInviteUrl, thirdEditionUrl} =
+  toJSON SiteSettings {assetHost, maintenance, inviteOnly, googlePrivateTrial, discordInviteUrl, thirdEditionUrl} =
     object
       [ "assetHost" .= assetHost
       , "maintenance" .= maintenance
       , "inviteOnly" .= inviteOnly
+      , "googlePrivateTrial" .= googlePrivateTrial
       , "discordInviteUrl" .= discordInviteUrl
       , "thirdEditionUrl" .= thirdEditionUrl
       ]
@@ -65,9 +67,10 @@ getApiV1SiteSettingsR :: Handler SiteSettings
 getApiV1SiteSettingsR = do
   assetHost <- getsApp (appAssetHost . appSettings)
   maintenance <- isJust <$> (getsApp appMaintenance >>= readTVarIO)
-  inviteOnly <- getsApp (appInviteOnly . appSettings)
+  googlePrivateTrial <- isJust <$> getsApp (appGoogleTrial . appSettings)
+  inviteOnly <- (googlePrivateTrial ||) <$> getsApp (appInviteOnly . appSettings)
   discordInviteUrl <- getsApp (appDiscordInviteUrl . appSettings)
-  thirdEditionUrl <- getsApp (appThirdEditionUrl . appSettings)
+  thirdEditionUrl <- if googlePrivateTrial then pure Nothing else getsApp (appThirdEditionUrl . appSettings)
   pure SiteSettings {..}
 
 putApiV1SettingsR :: Handler CurrentUser

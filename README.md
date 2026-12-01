@@ -53,6 +53,9 @@ If you would rather run it in Docker there is a one-liner for
 [by-hand version](./docs/install/docker-manual.md) if you want to write the
 compose file yourself.
 
+For a local Docker LCG install that can switch between password and Google-only
+sign-in, see [local login configuration](./docs/install/local-login.md).
+
 Later on, [upgrade.sh](./docs/install/updating.md) updates a Docker install or
 a checkout. The prebuilt package updates itself.
 

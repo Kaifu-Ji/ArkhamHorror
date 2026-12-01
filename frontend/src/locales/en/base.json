@@ -51,6 +51,10 @@
   "accountDormant": "This server is invite only, and this account has been inactive too long to sign in.",
   "language": "Language",
   "logIn": "Log in",
+  "googleTrial": {
+    "signIn": "Sign in with Google",
+    "denied": "Couldn't sign in. Use the Google account invited to this trial and try again."
+  },
   "newGame": "New Game",
   "newPassword": "New Password",
   "password": "Password",

@@ -76,6 +76,7 @@ library:
     - constraints-extras
     - containers
     - cryptohash-sha256
+    - crypton
     - crypton-x509-store
     - data-default-class
     - dependent-map

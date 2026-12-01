@@ -19,6 +19,10 @@
   "invalidEmailOrPassword": "邮箱或密码错误",
   "language": "语言",
   "logIn": "登录",
+  "googleTrial": {
+    "signIn": "使用 Google 登录",
+    "denied": "未能登录。请使用获邀参加试玩的 Google 账号重试。"
+  },
   "newGame": "新游戏",
   "newPassword": "新密码",
   "password": "密码",

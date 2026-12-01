@@ -9521,10 +9521,12 @@ library
       ArkhamBuild.OAuth
       Auth.ApiKey
       Auth.Feature
+      Auth.Google
       Auth.JWT
       Base.Api.Handler.Account
       Base.Api.Handler.Authentication
       Base.Api.Handler.CurrentUser
+      Base.Api.Handler.Google
       Base.Api.Handler.Notifications
       Base.Api.Handler.PasswordReset
       Base.Api.Handler.Registration
@@ -9628,6 +9630,7 @@ library
     , constraints-extras
     , containers
     , cryptohash-sha256
+    , crypton
     , crypton-x509-store
     , data-default-class
     , dependent-map
@@ -10230,6 +10233,7 @@ test-suite spec
       Arkham.UltimatumsAndBoons.UltimatumOfTheScreamSpec
       Arkham.UltimatumsAndBoons.UltimatumOfTheSpiralSpec
       Arkham.UltimatumsAndBoons.UltimatumOfUltimatumsSpec
+      Auth.GoogleSpec
       Entity.AnswerSpec
       Helpers.Achievements
       Helpers.Message
