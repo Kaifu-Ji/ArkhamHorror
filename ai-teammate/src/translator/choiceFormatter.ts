@@ -10,9 +10,9 @@ import type {
   RawPaymentAmountChoice,
   RawQuestion,
 } from '../types/arkham.js';
-import { CardDb, cleanCardText } from '../data/cardDb.js';
+import { CardDb, cleanCardText, type CardEntry } from '../data/cardDb.js';
 import { tokenCount } from './tokens.js';
-import { attackRisk, baseActionOdds, investigatorLocationId, unwrapCardContents } from './tacticalSignals.js';
+import { attackRisk, baseActionOdds, investigatorLocationId, testOdds, unwrapCardContents } from './tacticalSignals.js';
 
 export type QuestionCategory =
   | 'deck'
@@ -48,6 +48,7 @@ export interface FormattedOption {
     | 'action'
     | 'fast_or_reaction'
     | 'commit'
+    | 'uncommit'
     | 'assign_damage_horror'
     | 'auto_all'
     | 'other';
@@ -316,6 +317,12 @@ function findCardCodeById(game: RawGame, id: string): string | null {
   if (game.treacheries?.[id]) return game.treacheries[id].cardCode;
   if (game.events?.[id]) return game.events[id].cardCode;
   if (game.skills?.[id]) return game.skills[id].cardCode;
+  for (const cards of Object.values(game.skillTest?.committedCards ?? {})) {
+    for (const card of cards) {
+      const cc = unwrapCardContents(card);
+      if (cc.id === id && !cc.facedown) return cc.cardCode;
+    }
+  }
   for (const inv of Object.values(game.investigators ?? {})) {
     for (const c of inv.hand ?? []) {
       const cc = unwrapCardContents(c);
@@ -418,6 +425,42 @@ function describeCost(cost: unknown, lang: 'en' | 'zh'): string {
   }
 }
 
+function collectMessageTags(value: unknown, tags: string[]) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectMessageTags(item, tags);
+  } else if (value && typeof value === 'object' && 'tag' in value && typeof value.tag === 'string') {
+    tags.push(value.tag);
+    if ('contents' in value) collectMessageTags(value.contents, tags);
+  }
+}
+
+const skillIcons = [
+  ['SkillWillpower', 'skill_willpower', 'Willpower', '意志'],
+  ['SkillIntellect', 'skill_intellect', 'Intellect', '知识'],
+  ['SkillCombat', 'skill_combat', 'Combat', '战斗'],
+  ['SkillAgility', 'skill_agility', 'Agility', '敏捷'],
+] as const;
+
+function commitProjection(test: RawGame['skillTest'], card: CardEntry) {
+  if (!test) return;
+  const testedSkill = test.type?.tag === 'SkillSkillTest' ? test.type.contents : undefined;
+  const skill = skillIcons.find(([tag]) => tag === testedSkill);
+  if (!test.iconValues && !skill) return;
+  const bonus = test.iconValues
+    ? test.iconValues.reduce((total, [icon, weight]) => {
+        const field = icon.tag === 'WildIcon' ? 'skill_wild'
+          : icon.tag === 'SkillIcon' ? skillIcons.find(([tag]) => tag === icon.contents)?.[1] : undefined;
+        return total + (field ? card[field] ?? 0 : 0) * weight;
+      }, 0)
+    : (skill ? card[skill[1]] ?? 0 : 0) + (card.skill_wild ?? 0);
+  const signed = bonus < 0 ? `${bonus}` : `+${bonus}`;
+  const odds = test.valueBreakdown && testOdds(test.valueBreakdown, bonus);
+  return {
+    en: ` [${signed} ${skill?.[2] ?? 'skill'} from printed icons${odds ? ` -> ${odds.label} pass` : ''}]`,
+    zh: ` [印刷图标${skill?.[3] ?? '技能'}${signed}${odds ? ` → ${odds.label} 过检` : ''}]`,
+  };
+}
+
 function describeTarget(
   target: { tag: string; contents?: unknown; label?: string; innerTag?: string } | undefined,
   game: RawGame,
@@ -426,23 +469,24 @@ function describeTarget(
 ): { labelEn: string; labelZh: string; detailEn?: string; kind: FormattedOption['kind'] } {
   if (!target) return { labelEn: 'Select target', labelZh: '选择目标', kind: 'other' };
 
-  const msgTags = Array.isArray(rawMessages)
-    ? rawMessages
-        .map((m) => (m && typeof m === 'object' ? String((m as { tag?: string }).tag ?? '') : ''))
-        .filter(Boolean)
-    : [];
+  const msgTags: string[] = [];
+  collectMessageTags(rawMessages, msgTags);
 
   let prefixEn = '';
   let prefixZh = '';
   let kind: FormattedOption['kind'] = 'other';
-  if (msgTags.some((t) => t.includes('PlayCard') || t.includes('InitiatePlayCard'))) {
-    prefixEn = 'Play ';
-    prefixZh = '打出 ';
-    kind = 'action';
-  } else if (msgTags.some((t) => t.includes('SkillTestCommitCard') || t.includes('CommitCard'))) {
+  if (msgTags.some((t) => /^(?:SkillTest)?UncommitCard_?$/i.test(t))) {
+    prefixEn = 'Uncommit ';
+    prefixZh = '撤回已投入牌 ';
+    kind = 'uncommit';
+  } else if (msgTags.some((t) => /^(?:SkillTest)?CommitCard_?$/.test(t))) {
     prefixEn = 'Commit ';
     prefixZh = '投入技能牌 ';
     kind = 'commit';
+  } else if (msgTags.some((t) => t.includes('PlayCard') || t.includes('InitiatePlayCard'))) {
+    prefixEn = 'Play ';
+    prefixZh = '打出 ';
+    kind = 'action';
   } else if (msgTags.some((t) => t.includes('Move') && !t.includes('Remove'))) {
     prefixEn = 'Move to ';
     prefixZh = '移动至 ';
@@ -488,7 +532,7 @@ function describeTarget(
   };
 
   const t = unwrapTarget(target);
-  const sufEn = t.label ? ` (${db.translateI18nEn(t.label)})` : '';
+  const sufEn = (t.label ? ` (${db.translateI18nEn(t.label)})` : '') + (kind === 'uncommit' ? ' [already committed]' : '');
   const sufZh = t.label ? `（${db.translateI18nZh(t.label)}）` : '';
 
   switch (t.tag) {
@@ -501,13 +545,15 @@ function describeTarget(
         const nameZh = db.getCardNameZh(code);
         const iconsEn = db.getCardIconsEn(code);
         const iconsZh = db.getCardIconsZh(code);
-        const costEn = card?.cost !== undefined && card?.cost !== null ? `cost ${card.cost}` : '';
-        const costZh = card?.cost !== undefined && card?.cost !== null ? `${card.cost}费` : '';
+        const playCost = kind === 'commit' || kind === 'uncommit' ? undefined : card?.cost;
+        const costEn = playCost != null ? `cost ${playCost}` : '';
+        const costZh = playCost != null ? `${playCost}费` : '';
         const metaEn = [costEn, iconsEn].filter(Boolean).join(', ');
         const metaZh = [costZh, iconsZh].filter(Boolean).join('/');
+        const projection = kind === 'commit' && card ? commitProjection(game.skillTest, card) : undefined;
         return {
-          labelEn: `${prefixEn}${nameEn}${metaEn ? ` [${metaEn}]` : ''}${sufEn}`,
-          labelZh: `${prefixZh}${nameZh}${metaZh ? `[${metaZh}]` : ''}${sufZh}`,
+          labelEn: `${prefixEn}${nameEn}${metaEn ? ` [${metaEn}]` : ''}${sufEn}${projection?.en ?? ''}`,
+          labelZh: `${prefixZh}${nameZh}${metaZh ? `[${metaZh}]` : ''}${sufZh}${projection?.zh ?? ''}`,
           detailEn: db.getCardTextEn(code) || undefined,
           kind,
         };
@@ -520,9 +566,11 @@ function describeTarget(
     }
     case 'CardCodeTarget': {
       const code = String(t.contents ?? '');
+      const card = db.getCardEn(code);
+      const projection = kind === 'commit' && card ? commitProjection(game.skillTest, card) : undefined;
       return {
-        labelEn: `${prefixEn}${db.getCardNameEn(code)}${sufEn}`,
-        labelZh: `${prefixZh}${db.getCardNameZh(code)}${sufZh}`,
+        labelEn: `${prefixEn}${db.getCardNameEn(code)}${sufEn}${projection?.en ?? ''}`,
+        labelZh: `${prefixZh}${db.getCardNameZh(code)}${sufZh}${projection?.zh ?? ''}`,
         detailEn: db.getCardTextEn(code) || undefined,
         kind,
       };
@@ -1149,14 +1197,14 @@ function classifyQuestionCategory(
   if (innerTag === 'PlayerWindowChooseOne') {
     const hasEndTurn = options.some((o) => o.kind === 'end_turn');
     if (hasEndTurn) return 'action_turn';
-    if (game.skillTest && options.some((o) => o.kind === 'start_test' || o.kind === 'commit')) {
+    if (game.skillTest && options.some((o) => o.kind === 'start_test' || o.kind === 'commit' || o.kind === 'uncommit')) {
       return 'skill_commit';
     }
     return 'fast_window';
   }
   if (innerTag === 'WindowChooseOne') return 'reaction_window';
   if (options.some((o) => o.kind === 'assign_damage_horror')) return 'damage_horror';
-  if (options.some((o) => o.kind === 'start_test' || o.kind === 'commit')) return 'skill_commit';
+  if (options.some((o) => o.kind === 'start_test' || o.kind === 'commit' || o.kind === 'uncommit')) return 'skill_commit';
   if (options.some((o) => o.kind === 'end_turn')) return 'action_turn';
   if (game.phase === 'UpkeepPhase' && options.some((o) => /^Discard \/ Mulligan /i.test(o.labelEn))) return 'general';
   if (game.inSetup && (

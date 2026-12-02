@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CardDb } from '../src/data/cardDb.js';
+import { evaluateL0Rule } from '../src/brain/l0Rules.js';
 import {
   formatQuestion,
   validateAmountsSelection,
@@ -14,6 +15,7 @@ const db = CardDb.fromInMemory(
     { code: '01020', name: 'Machete', real_name: 'Machete', cost: 3, text: '[action] Fight. +1 combat.' },
     { code: '01111', name: 'Study', real_name: 'Study', text: 'Study revealed.' },
     { code: '01159', name: 'Ghoul Minion', real_name: 'Ghoul Minion', health: 2 },
+    { code: '02021', name: 'Strange Solution', cost: 1, skill_wild: 1, skill_intellect: 1, text: 'Identify the solution.' },
   ],
   [
     { code: '01001', name: '罗兰·班克斯', real_name: 'Roland Banks' },
@@ -57,6 +59,77 @@ const baseGame: RawGame = {
   agendas: {},
   question: {},
 };
+
+test('wrapped wire commit and uncommit options show relevant icons and odds, not a forced start', () => {
+  const solution = { tag: 'PlayerCard', contents: { id: 'solution', cardCode: 'c02021' } };
+  const otherSolution = { ...solution, contents: { ...solution.contents, id: 'committed-solution' } };
+  const commit = { tag: 'SkillTestMessage', contents: { tag: 'SkillTestCommitCard_', contents: ['01001', solution] } };
+  const game: RawGame = {
+    ...baseGame,
+    investigators: {
+      '01001': { ...baseGame.investigators['01001'], hand: [solution] },
+    },
+    skillTest: {
+      type: { tag: 'SkillSkillTest', contents: 'SkillAgility' },
+      iconValues: [[{ tag: 'SkillIcon', contents: 'SkillAgility' }, 1], [{ tag: 'WildIcon' }, 1]],
+      committedCards: { '01001': [otherSolution] },
+      valueBreakdown: {
+        skillValue: 3, difficulty: 4, failTies: false,
+        tokens: [
+          { face: 'PlusOne', count: 2, value: 1, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'Zero', count: 2, value: 0, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'MinusOne', count: 7, value: -1, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'MinusTwo', count: 4, value: -2, autoFail: false, autoSuccess: false, revealsAnother: false },
+          { face: 'AutoFail', count: 1, value: null, autoFail: true, autoSuccess: false, revealsAnother: false },
+        ],
+      },
+    },
+  };
+  const q = formatQuestion({
+    tag: 'ChooseOne',
+    choices: [
+      { tag: 'TargetLabel', target: { tag: 'CardIdTarget', contents: 'solution' }, messages: [commit, { tag: 'Do', contents: commit }] },
+      { tag: 'TargetLabel', target: { tag: 'CardIdTarget', contents: 'committed-solution' }, messages: [
+        { tag: 'Run', contents: [{ tag: 'Do', contents: { tag: 'SkillTestMessage', contents:
+          { tag: 'SkillTestUncommitCard_', contents: ['01001', otherSolution] },
+        } }] },
+      ] },
+      { tag: 'StartSkillTestButton' },
+    ],
+  }, game, 'p2', db);
+  assert.equal(q.kind, 'choice');
+  assert.equal(q.category, 'skill_commit');
+  assert.equal(evaluateL0Rule(q), null, 'L0 must not skip the live commit window');
+  assert.deepEqual(q.options.map((o) => o.kind), ['commit', 'uncommit', 'start_test']);
+  assert.match(q.options[0].labelEn, /Commit Strange Solution.*\+1 Agility.*25% pass/);
+  assert.doesNotMatch(q.options[0].labelEn, /cost 1/);
+  assert.equal(q.options[0].detailEn, 'Identify the solution.');
+  assert.match(q.options[1].labelEn, /Uncommit Strange Solution.*already committed/);
+});
+
+test('a skill window with an unrecognized action is not skipped by L0', () => {
+  const next = { tag: 'StartSkillTestButton' };
+  const unknown = { tag: 'TargetLabel', target: { tag: 'CardIdTarget', contents: 'card-machete' }, messages: [{ tag: 'FutureGameEffect' }] };
+  const q = formatQuestion({ tag: 'ChooseOne', choices: [unknown, next] }, baseGame, 'p2', db);
+  assert.equal(evaluateL0Rule(q), null);
+});
+
+test('wrapped fight and evade target messages retain their action labels', () => {
+  const q = formatQuestion({
+    tag: 'ChooseOne',
+    choices: ['Fight', 'Evade'].map((action) => ({
+      tag: 'TargetLabel',
+      target: { tag: 'EnemyTarget', contents: 'e1' },
+      messages: [{ tag: 'Run', contents: [{ tag: 'Do', contents: {
+        tag: `${action}Message`, contents: { tag: action === 'Fight' ? 'AttackTarget_' : 'TryEvadeTarget_' },
+      } }] }],
+    })),
+  }, baseGame, 'p2', db);
+  assert.equal(q.kind, 'choice');
+  assert.deepEqual(q.options.map((o) => o.kind), ['action', 'action']);
+  assert.match(q.options[0].labelEn, /^Fight Enemy: Ghoul Minion/);
+  assert.match(q.options[1].labelEn, /^Evade Enemy: Ghoul Minion/);
+});
 
 test('upkeep hand-size discards are routine, not opening mulligans', () => {
   const raw: RawQuestion = {

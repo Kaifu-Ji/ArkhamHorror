@@ -65,10 +65,10 @@ export function evaluateL0Rule(question: FormattedQuestion): L0Decision | null {
     };
   }
 
-  // 3. Skill test confirmation where there are no commitable cards (only StartSkillTest / ApplyResults / pass)
+  // 3. Never bypass an unrecognized or meaningful option in a commit window.
   if (
     question.category === 'skill_commit' &&
-    !opts.some((o) => o.kind === 'commit' || o.kind === 'fast_or_reaction' || o.kind === 'action')
+    opts.every((o) => o.kind === 'start_test' || o.kind === 'apply_results' || o.kind === 'pass')
   ) {
     const startOpt =
       opts.find((o) => o.kind === 'start_test' || o.kind === 'apply_results') ??

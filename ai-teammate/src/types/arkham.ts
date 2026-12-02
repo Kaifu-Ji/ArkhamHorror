@@ -207,6 +207,7 @@ export interface RawSkillTest {
   difficulty?: unknown;
   modifiedDifficulty?: number | null;
   modifiedSkillValue?: number | null;
+  iconValues?: Array<[{ tag: string; contents?: string }, number]>;
   step?: string;
   committedCards?: Record<string, RawCard[]>;
   revealedChaosTokens?: RawChaosToken[];
