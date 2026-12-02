@@ -221,7 +221,7 @@ async function main() {
   const seats = presets.map((preset, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
     const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
-    const system2 = createSystem2Client(cfg.system2, deadline);
+    const system2 = createSystem2Client(cfg.system2, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L2', status: 429 }));
     if (!system1.isEnabled || !system2.isConfigured) throw new Error('Both live model deployments must be configured');
     const memory = new TacticalMemoryStore(path.join(dir, `seat-${n + 1}`));
     return {

@@ -60,7 +60,7 @@ npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stat
 
 战术提示读取实时盘面和当前卡面，不按剧本名称套攻略。AI 开局会看到自己按类别整理的无序牌表；实战只使用自己牌库的剩余张数估算，不读取牌序或队友手牌。未解析的混乱符号、抽额外标记、搜索路径限制和特殊伤害规则可能让估算与实际结算不同。
 
-跑测时会连接一席玩家 WebSocket，旁观者可用控制台输出的牌局 ID 打开 `/#/games/<id>/spectate`。逐步记录单独标记 L1 的 HTTP 429（包括重试成功的请求），并记录 L2 返回的缓存输入 token。
+跑测时会连接一席玩家 WebSocket，旁观者可用控制台输出的牌局 ID 打开 `/#/games/<id>/spectate`。逐步记录分别标记 L1 和 Azure Foundry L2 的 HTTP 429（包括重试成功的请求），并记录 L2 返回的缓存输入 token。
 
 ## 停止与保留数据
 

@@ -26,6 +26,7 @@ async function withHttpRetries<T>(
   timeoutMs: number,
   parentSignal: AbortSignal | undefined,
   consume: (response: Response, latencyMs: number) => Promise<T>,
+  onThrottle?: () => void,
 ): Promise<T> {
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([controller.signal, parentSignal]) : controller.signal;
@@ -37,6 +38,7 @@ async function withHttpRetries<T>(
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
       const response = await fetch(url, { ...request, signal });
+      if (response.status === 429) onThrottle?.();
       signal.throwIfAborted();
       const elapsedMs = performance.now() - startedAt;
       const retryable = response.status === 429 || (response.status >= 500 && response.status < 600);
@@ -107,7 +109,11 @@ class AzureFoundrySystem2Client implements System2Client {
   readonly provider: System2Provider = 'azure-foundry';
   private cachedEntraToken: { token: string; expiresAt: number } | null = null;
 
-  constructor(private readonly cfg: AppConfig['system2'], private readonly signal?: AbortSignal) {}
+  constructor(
+    private readonly cfg: AppConfig['system2'],
+    private readonly signal?: AbortSignal,
+    private readonly onThrottle?: () => void,
+  ) {}
 
   get modelName(): string {
     return this.cfg.azureFoundry.deployment;
@@ -196,6 +202,7 @@ class AzureFoundrySystem2Client implements System2Client {
       signal: this.signal,
       provider: this.provider,
       fallbackModel: deployment,
+      onThrottle: this.onThrottle,
     });
   }
 }
@@ -342,6 +349,7 @@ async function callOpenAiStyleEndpoint(params: {
   signal?: AbortSignal;
   provider: System2Provider;
   fallbackModel: string;
+  onThrottle?: () => void;
 }): Promise<System2Response> {
   return withHttpRetries(params.url, {
     method: 'POST',
@@ -380,10 +388,10 @@ async function callOpenAiStyleEndpoint(params: {
       model: data.model || params.fallbackModel,
       provider: params.provider,
     };
-  });
+  }, params.onThrottle);
 }
 
-export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal): System2Client {
+export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal, onThrottle?: () => void): System2Client {
   switch (cfg.provider) {
     case 'deepseek':
       return new OpenAiCompatibleSystem2Client(
@@ -411,6 +419,6 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
       );
     case 'azure-foundry':
     default:
-      return new AzureFoundrySystem2Client(cfg, signal);
+      return new AzureFoundrySystem2Client(cfg, signal, onThrottle);
   }
 }

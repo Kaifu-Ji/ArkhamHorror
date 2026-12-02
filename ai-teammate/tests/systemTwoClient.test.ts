@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createSystem2Client } from '../src/brain/systemTwoClient.js';
 import { loadConfig } from '../src/config.js';
 
-function createTerraClient(timeoutMs = 10_000, signal?: AbortSignal) {
+function createTerraClient(timeoutMs = 10_000, signal?: AbortSignal, onThrottle?: () => void) {
   const config = loadConfig().system2;
   return createSystem2Client({
     ...config,
@@ -16,7 +16,7 @@ function createTerraClient(timeoutMs = 10_000, signal?: AbortSignal) {
       authMode: 'api-key',
       apiKey: 'mock-key',
     },
-  }, signal);
+  }, signal, onThrottle);
 }
 
 const messages = [{ role: 'user' as const, content: 'Choose an action' }];
@@ -38,7 +38,8 @@ for (const headers of [
           usage: { prompt_tokens: 40, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 25 } },
         }));
 
-    const completion = createTerraClient().complete(messages);
+    let throttles = 0;
+    const completion = createTerraClient(undefined, undefined, () => throttles++).complete(messages);
     void completion.catch(() => undefined);
     await flush();
     t.mock.timers.tick(999);
@@ -48,6 +49,7 @@ for (const headers of [
     await flush();
     assert.equal(attempts, 2);
     const result = await completion;
+    assert.equal(throttles, 1);
     assert.deepEqual(result.usage, { inputTokens: 40, outputTokens: 3, cachedInputTokens: 25 });
     assert.equal(result.text, 'action');
     assert.equal(result.model, 'terra-version');
