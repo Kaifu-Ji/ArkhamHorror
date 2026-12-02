@@ -346,12 +346,13 @@ export function serializeGameState(
         clueObjective = `team spendable clues ${spendable} / required ${required} (need ${deficit} more)${title ? ` at ${title}` : ''}${deficit > 0 ? ' — NOT sufficient to advance yet' : '; verify printed timing, location and other restrictions'}`;
       }
     }
-    const abilities = actText.split(/\n+/).filter((line) => /^\s*\[(Action|Fast|Reaction)\]/i.test(line));
+    const abilities = actText.split(' / ').filter((line) => /^\s*\[(Action|Fast|Reaction)\]/i.test(line));
     const abilityLines = abilities.map((text) => {
-      const printedCost = /\bspend (\d+) (\[PerInvestigator\] )?clue(?:s)?\b/i.exec(text.split(':')[0]);
+      const costs = text.split(':')[0];
+      const printedCost = /\bspend (\d+) (\[PerInvestigator\] )?clues?\b( per investigator\b)?/i.exec(costs);
       if (!printedCost) return `Active Act ability: ${text} (check timing/cost in legal options)`;
-      const required = Number(printedCost[1]) * (printedCost[2] ? playerCount : 1);
-      const held = /as a group|investigators\b/i.test(text.split(':')[0])
+      const required = Number(printedCost[1]) * (printedCost[2] || printedCost[3] ? playerCount : 1);
+      const held = /as a group|investigators\b/i.test(costs)
         ? spenders.reduce((sum, i) => sum + tokenCount(i.tokens, 'Clue'), 0)
         : aiInv && spenders.includes(aiInv) ? tokenCount(aiInv.tokens, 'Clue') : 0;
       return `Active Act ability: ${text} (printed clue check ${held}/${required}; ${held < required ? 'not enough clues' : 'enough clues by count; check timing/location and other costs'})`;

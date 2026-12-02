@@ -257,7 +257,7 @@ test('board facts separate printed spawns from live elite enemies and expose act
   const game = buildSampleGame();
   game.roundCount = 1;
   const db = CardDb.fromInMemory([
-    { code: '01108', name: 'Search', text: '[action] Spend 9 clues: Draw the top card.' },
+    { code: '01108', name: 'Search', text: 'An objective.\n[action] The investigators spend 2 clues per investigator, as a group: Draw the top card.' },
     { code: '01105', name: 'The Clock', text: 'Spawn the Hidden Boss.' },
     { code: '01157', name: 'Hidden Boss', traits: 'Monster. Elite.' },
   ]);
@@ -269,7 +269,7 @@ test('board facts separate printed spawns from live elite enemies and expose act
   assert.match(before.summaryEn, /Agenda 1A: The Clock .*total doom 2 \/ threshold 5/);
   assert.match(before.summaryEn, /Agenda card text \(rules\/conditions, not a record of what has happened\): Spawn the Hidden Boss/);
   assert.match(before.compactStateForL1, /Live Elite Enemies in Play: NONE/);
-  assert.match(before.compactStateForL1, /Active Act ability: \[Action\].*printed clue check \d+\/9; not enough clues/i);
+  assert.match(before.compactStateForL1, /Active Act ability: \[Action\].*printed clue check 3\/4; not enough clues/i);
   boss.placement = { tag: 'AtLocation', contents: 'loc-study' };
   const after = serializeGameState(game, 'ai-player', db);
   assert.match(after.summaryEn, /Live Elite Enemies in Play: Hidden Boss/);
