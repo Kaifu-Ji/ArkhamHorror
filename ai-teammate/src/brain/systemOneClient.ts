@@ -130,7 +130,7 @@ export class SystemOneClient {
         best_choice: {
           type: 'choice',
           instructions:
-            'Pick the strongest legal Arkham LCG option using live enemies, Act costs and round priorities. Avoid AoO and friendly fire, prefer concrete objective progress, and use the displayed post-commit odds and success effects. Do not spend extra cards on a favorable test without meaningful benefit. Agenda text is not evidence that an enemy spawned. Early resignation can lose the scenario.',
+            'Pick the strongest legal Arkham LCG option using live enemies, Act costs and round priorities. Avoid AoO and friendly fire. Do not investigate a location with zero clues unless an explicit effect benefits. Use post-commit odds and success effects; do not spend extra cards on a favorable test without benefit. Agenda text is not evidence of a spawn. Early resignation can lose the scenario.',
           criteria,
         },
         risk_level: {

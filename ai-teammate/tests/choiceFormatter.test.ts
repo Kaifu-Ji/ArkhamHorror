@@ -165,6 +165,21 @@ test('fight targets warn about missing against an enemy engaged with a teammate,
   assert.match(question.options[2].labelEn, /FRIENDLY FIRE ON MISS/);
 });
 
+test('an available Investigate at a revealed empty location is marked, without hiding the action', () => {
+  const raw: RawQuestion = {
+    tag: 'ChooseOne',
+    choices: [{ tag: 'InvestigateLabel', locationId: 'loc1' }],
+  };
+  const empty = { ...baseGame, locations: { loc1: { ...baseGame.locations.loc1, tokens: { Clue: 0 } } } };
+  const full = formatQuestion(raw, baseGame, 'p2', db);
+  const out = formatQuestion(raw, empty, 'p2', db);
+  assert.equal(full.kind, 'choice');
+  assert.equal(out.kind, 'choice');
+  assert.doesNotMatch(full.options[0].labelEn, /0 clues here/);
+  assert.match(out.options[0].labelEn, /0 clues here: investigate only for a separate explicit effect/);
+  assert.equal(out.options[0].answerIndex, full.options[0].answerIndex);
+});
+
 test('wrapped fight and evade target messages retain their action labels', () => {
   const q = formatQuestion({
     tag: 'ChooseOne',

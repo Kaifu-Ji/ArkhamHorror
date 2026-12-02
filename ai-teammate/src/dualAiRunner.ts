@@ -75,7 +75,7 @@ function latency(values: number[]) {
 
 type ModelCall = {
   seat: number; scenario: string; tier: 'L1' | 'L2'; ms: number;
-  usage: TokenUsage | null; model?: string; error?: string; finishReason?: string; completionAttempts?: number;
+  usage: TokenUsage | null; model?: string; error?: string; finishReason?: string; completionAttempts?: number; timedOutAttempts?: number;
 };
 
 export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
@@ -91,6 +91,7 @@ export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
       ...latency(rows.map((c) => c.ms)), input, output, cached, usd, aud: usd === null ? null : usd * 1.42,
       models: [...new Set(rows.flatMap((c) => c.model ? [c.model] : []))],
       retriedCompletions: rows.filter((c) => (c.completionAttempts ?? 1) > 1).length,
+      timedOutAttempts: rows.reduce((total, c) => total + (c.timedOutAttempts ?? 0), 0),
       missingUsage: rows.length - usage.length, failures: rows.filter((c) => c.error).length,
       cachedReported: usage.filter((u) => u.cachedInputTokens !== undefined).length,
     }];
@@ -202,7 +203,7 @@ async function main() {
   let status = 'stopped';
   let failure: string | undefined;
 
-  async function measure<T extends { usage: TokenUsage | null; model: string; finishReason?: string; completionAttempts?: number }>(seat: number, tier: ModelCall['tier'], run: () => Promise<T>) {
+  async function measure<T extends Pick<ModelCall, 'usage' | 'finishReason' | 'completionAttempts' | 'timedOutAttempts'> & { model: string }>(seat: number, tier: ModelCall['tier'], run: () => Promise<T>) {
     deadline.throwIfAborted();
     const t = performance.now();
     let response: T | undefined;
@@ -214,8 +215,8 @@ async function main() {
       error = e instanceof Error ? e.message : String(e);
       throw e;
     } finally {
-      const { usage = null, model, finishReason, completionAttempts } = response ?? {};
-      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, ms: performance.now() - t, error };
+      const { usage = null, model, finishReason, completionAttempts, timedOutAttempts } = response ?? {};
+      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, timedOutAttempts, ms: performance.now() - t, error };
       calls.push(entry);
       log('model', entry);
     }

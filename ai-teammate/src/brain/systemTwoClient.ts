@@ -8,6 +8,10 @@ const execFileAsync = promisify(execFile);
 const MAX_HTTP_RETRIES = 2;
 const INITIAL_RETRY_DELAY_MS = 500;
 const DEEPSEEK_THINKING_MIN_TOKENS = 4096;
+const DEEPSEEK_THINKING_MIN_TIMEOUT_MS = 60_000;
+const DEEPSEEK_RECOVERY_TIMEOUT_MS = 15_000;
+
+const isTimeout = (error: unknown) => error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name);
 
 function retryAfterMs(headers: Headers): number {
   const retryAfter = headers.get('retry-after');
@@ -77,6 +81,7 @@ export interface System2Response {
   provider: System2Provider;
   finishReason?: string;
   completionAttempts?: number;
+  timedOutAttempts?: number;
 }
 
 export interface System2Client {
@@ -263,20 +268,24 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     }
 
     const started = performance.now();
-    const timeout = deepseek ? AbortSignal.timeout(this.timeoutMs) : undefined;
-    const signal = timeout && this.signal ? AbortSignal.any([timeout, this.signal]) : timeout ?? this.signal;
     const request = {
       url,
       headers: { Authorization: `Bearer ${this.apiKey}` },
       body,
-      timeoutMs: this.timeoutMs,
-      signal,
+      timeoutMs: deepseek && reasoning ? Math.max(this.timeoutMs, DEEPSEEK_THINKING_MIN_TIMEOUT_MS) : this.timeoutMs,
+      signal: this.signal,
       provider: this.provider,
       fallbackModel: this.modelName,
       onThrottle: this.onThrottle,
     };
-    const first = await callOpenAiStyleEndpoint(request);
-    if (!deepseek || first.finishReason !== 'length' || (first.text && !opts?.jsonMode)) return first;
+    let first: System2Response | undefined;
+    try {
+      first = await callOpenAiStyleEndpoint(request);
+    } catch (error) {
+      this.signal?.throwIfAborted();
+      if (!deepseek || !reasoning || !isTimeout(error)) throw error;
+    }
+    if (first && (!deepseek || first.finishReason !== 'length' || (first.text && !opts?.jsonMode))) return first;
 
     const retryBody: Record<string, unknown> = { ...body, max_tokens: officialThinkingModel ? maxTokens : maxTokens * 2 };
     if (officialThinkingModel) {
@@ -284,18 +293,25 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       retryBody.thinking = { type: 'disabled' };
     }
     try {
-      const retry = await callOpenAiStyleEndpoint({ ...request, body: retryBody });
-      const usage = first.usage && retry.usage ? {
+      const retry = await callOpenAiStyleEndpoint({ ...request, body: retryBody, timeoutMs: Math.min(this.timeoutMs, DEEPSEEK_RECOVERY_TIMEOUT_MS) });
+      const usage = !first ? retry.usage : first.usage && retry.usage ? {
         inputTokens: first.usage.inputTokens + retry.usage.inputTokens,
         outputTokens: first.usage.outputTokens + retry.usage.outputTokens,
         cachedInputTokens: first.usage.cachedInputTokens === undefined || retry.usage.cachedInputTokens === undefined
           ? undefined : first.usage.cachedInputTokens + retry.usage.cachedInputTokens,
       } : null;
-      return { ...retry, usage, completionAttempts: 2, latencyMs: Math.round(performance.now() - started) };
+      return { ...retry, usage, completionAttempts: 2, timedOutAttempts: first ? 0 : 1, latencyMs: Math.round(performance.now() - started) };
     } catch (error) {
       this.signal?.throwIfAborted();
-      console.warn('[System2] DeepSeek truncated-response retry failed:', error instanceof Error ? error.message : String(error));
-      return { ...first, completionAttempts: 2, latencyMs: Math.round(performance.now() - started) };
+      const timedOut = isTimeout(error);
+      if (!first && !timedOut) throw error;
+      console.warn('[System2] DeepSeek recovery request failed:', error instanceof Error ? error.message : String(error));
+      return {
+        ...(first ?? { text: '', usage: null, model: this.modelName, provider: this.provider, finishReason: 'timeout' }),
+        completionAttempts: 2,
+        timedOutAttempts: Number(!first) + Number(timedOut),
+        latencyMs: Math.round(performance.now() - started),
+      };
     }
   }
 }

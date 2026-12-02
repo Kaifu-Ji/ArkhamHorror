@@ -54,9 +54,9 @@ npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stat
 
 每次运行创建两个独立的本地测试账号和一局可观战的《狂热者之夜》战役；账号和牌局都保留在数据库中。该命令默认最多提交 1200 次答案、运行 30 分钟，可用 `--max-steps` 和 `--max-seconds` 降低上限。`--difficulty Hard` 可跑困难难度。若 Compose 容器使用默认名称，`--docker-stats` 同时采样网页和数据库的 CPU、内存。逐步记录和汇总 JSON 默认保存在 git 忽略的 `ai-teammate/data/dual-ai-*`，也可用 `--output-dir` 指定。单次试跑不代表通关率。
 
-AI 投入后不会撤回；若过检率已高且准确可知，又无提高成功率或结算效果，AI 会保留事件或支援牌。攻击与队友交战的敌人时，选项会提示未命中可能误伤队友。
+AI 投入后不会撤回；若过检率已高且准确可知，又无提高成功率或结算效果，AI 会保留事件或支援牌。攻击与队友交战的敌人时，选项会提示未命中可能误伤队友；无线索的地点也会在调查选项上标明，仍允许为其他明确效果调查。
 
-对比 System 2 时，可为每个进程分别设置 `SYSTEM2_PROVIDER`，并用相同的 `--seat-1 zoey-samaras-64403 --seat-2 rex-murphy-64404`。DeepSeek 官方接口使用 `DEEPSEEK_MODEL=deepseek-flash`；密钥只放在本地未跟踪的 `.env`。进程变量优先于 `.env`；同一 `.env` 有重复定义时最后一项生效。DeepSeek 思考模式至少留 4096 token；官方模型因长度截断时，在同一超时预算内关闭思考重试一次。汇总区分实际返回的模型及输入、缓存和输出 token，包含重试用量；峰谷计费须按实际调用时间和官方费率核算，不能套用 Terra 单价。
+对比 System 2 时，可为每个进程分别设置 `SYSTEM2_PROVIDER`，并用相同的 `--seat-1 zoey-samaras-64403 --seat-2 rex-murphy-64404`。DeepSeek 官方接口使用 `DEEPSEEK_MODEL=deepseek-flash`；密钥只放在本地未跟踪的 `.env`。进程变量优先于 `.env`；同一 `.env` 有重复定义时最后一项生效。DeepSeek 思考模式至少留 4096 token 和 60 秒；官方模型截断或请求超时时，关闭思考重试一次（最多 15 秒，不重试主动取消）。汇总分别记录输入、缓存和输出 token 与超时；只算 API 实际返回的用量，峰谷费用按实际调用时间和官方费率核算。
 
 佐伊和黛西按各自预设路线用可用 XP 换牌，升级不调用模型；签名牌和弱点不进入替换表，战役剧情牌仍由引擎保管。跑测工具用已确认的购买记录结转剩余 XP，不依赖后端的已花 XP 显示。
 

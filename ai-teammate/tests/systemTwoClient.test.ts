@@ -90,6 +90,50 @@ test('DeepSeek retries a length-truncated JSON reply once without thinking and b
   assert.deepEqual(result.usage, { inputTokens: 160, outputTokens: 4106, cachedInputTokens: 64 });
 });
 
+test('a DeepSeek thinking timeout recovers without thinking; caller cancellation does not retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  const signals: AbortSignal[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    const signal = init.signal!;
+    signals.push(signal);
+    attempts++;
+    if (body.thinking?.type === 'disabled') {
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"choice_index":2}' } }],
+        usage: { prompt_tokens: 80, prompt_cache_hit_tokens: 64, completion_tokens: 10 },
+      });
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const cfg = loadConfig().system2;
+  const client = (signal?: AbortSignal) => createSystem2Client({
+    ...cfg, provider: 'deepseek', reasoningEffort: 'low', maxTokens: 1600, timeoutMs: 45_000,
+    deepseek: { baseUrl: 'https://deepseek.example/v1', apiKey: 'mock-key', model: 'deepseek-flash' },
+  }, signal);
+  const completion = client().complete(messages, { jsonMode: true });
+  void completion.catch(() => undefined);
+  t.mock.timers.tick(59_999);
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(signals[0].aborted, false);
+  t.mock.timers.tick(1);
+  const result = await completion;
+  assert.equal(attempts, 2);
+  assert.equal(result.timedOutAttempts, 1);
+  assert.equal(result.text, '{"choice_index":2}');
+  assert.equal(result.usage?.cachedInputTokens, 64);
+
+  const parent = new AbortController();
+  const cancelled = client(parent.signal).complete(messages);
+  parent.abort(new DOMException('caller stopped', 'AbortError'));
+  await assert.rejects(cancelled, /caller stopped/);
+  assert.equal(attempts, 3);
+});
+
 for (const headers of [
   { 'Retry-After': '1' },
   { 'Retry-After': new Date(now + 1000).toUTCString() },

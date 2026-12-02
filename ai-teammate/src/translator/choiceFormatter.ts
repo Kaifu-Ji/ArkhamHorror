@@ -795,7 +795,11 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
       `未命中可能误伤 ${teammates.map((other) => db.getCardNameZh(other.cardCode)).join('、')}；安全时先接战`,
     );
   }
-  const investigate = action === 'investigate' || actions.includes('investigate');
+  const investigate = action === 'investigate' || actions.includes('investigate') || /^Investigate(?:Label)?\b/.test(msg.tag)
+    || /^(?:Investigate\b|\[Investigate\])/.test(option.labelEn);
+  if (investigate && location?.revealed && tokenCount(location.tokens, 'Clue') === 0) {
+    add('0 clues here: investigate only for a separate explicit effect', '此处无线索；仅在有其他明确收益时调查');
+  }
   const skill = msg.skillType?.toLowerCase();
   const value = skill?.endsWith('willpower') ? inv.modifiedWillpower ?? inv.willpower
     : skill?.endsWith('intellect') || investigate ? inv.modifiedIntellect ?? inv.intellect
