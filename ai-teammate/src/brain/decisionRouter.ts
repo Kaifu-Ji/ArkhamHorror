@@ -78,7 +78,8 @@ export class DecisionRouter {
       partnerInvestigatorCode: state.partnerInvestigatorCode,
       partnerInvestigatorName: state.partnerInvestigatorNameZh,
     });
-    if (mem.deckPlaybook || !this.system2.isConfigured) return;
+    if (mem.deckPlaybook || mem.openingPlaybookAttempted || !this.system2.isConfigured) return;
+    this.memoryStore.markOpeningPlaybookAttempted(gameId);
 
     try {
       const res = await this.system2.complete(
@@ -92,7 +93,7 @@ export class DecisionRouter {
             content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist and applicable preset guidance to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Verify against available cards and legal options; do not infer draw order or your partner's deck.\n\n${mem.pilotingGuideEn ?? ''}\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
           },
         ],
-        { jsonMode: true, maxTokens: 500 },
+        { jsonMode: true, maxTokens: 500, quick: true },
       );
 
       const parsed = extractJsonObject<{
@@ -118,10 +119,10 @@ export class DecisionRouter {
       const response = await this.system2.complete([
         { role: 'system', content: `${PERMANENT_TACTICAL_GUIDE_EN}
 
-Give the whole team one concise round assessment. Agenda text describes rules and possible future events, never evidence that a creature spawned. Use only the live enemy lists. Assign concrete goals to investigators by name, in order. Don't invent costs, assets, safe paths or a boss. Resignation is not victory: reserve it for unavoidable defeat or a finished partial objective and exhausted clock. Output JSON only:
+Give the team one concise assessment. P1: name the most urgent threat or objective and the investigator who acts first. P2: give the partner's concrete follow-up (where, what, and why). P3: only the fallback or preparation that fits before the next doom threshold. Check which investigators can actually contribute clues and when; if the full cost is ready but the window is not open, hold position without spending it elsewhere. Distinguish enemies in play from future Agenda text. Never invent costs, assets, safe paths or enemies. Resign only for otherwise unavoidable defeat or when this scenario explicitly rewards partial progress and the clock rules out better progress. Output JSON only:
 {"situationBrief":"one short factual sentence","priorities":["P1 concrete goal","P2 concrete goal","P3 concrete goal"],"resignPolicy":"DO_NOT_RESIGN or RESIGN_IF_LETHAL or SAFE_RESIGN_OK"}` },
         { role: 'user', content: board.facts },
-      ], { jsonMode: true, maxTokens: 700 });
+      ], { jsonMode: true, maxTokens: 700, quick: true });
       const parsed = extractJsonObject<Partial<RoundPriorityStack>>(response.text);
       if (typeof parsed.situationBrief !== 'string' || !parsed.situationBrief.trim() ||
           !Array.isArray(parsed.priorities) || parsed.priorities.length !== 3 ||
@@ -165,8 +166,6 @@ Give the whole team one concise round assessment. Agenda text describes rules an
       if (!forward.length) throw new Error('No forward choice in skill commit window');
       question = { ...question, options: forward };
     }
-    await this.ensureRoundPriority(gameId, state);
-
     // Tier 0: Deterministic rules (0ms)
     const t0Start = performance.now();
     const l0 = evaluateL0Rule(question);
@@ -186,8 +185,10 @@ Give the whole team one concise round assessment. Agenda text describes rules an
       return outcome;
     }
 
-    // Ensure opening playbook once both investigators exist (non-blocking if already cached)
-    await this.ensureOpeningPlaybook(gameId, state);
+    if (question.kind === 'choice') {
+      if (['mulligan', 'action_turn'].includes(question.category)) await this.ensureOpeningPlaybook(gameId, state);
+      await this.ensureRoundPriority(gameId, state);
+    }
 
     // Numeric amount questions go straight to L2 (with strict validation + safe fallback)
     if (question.kind !== 'choice') {

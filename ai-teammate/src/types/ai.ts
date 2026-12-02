@@ -80,6 +80,7 @@ export interface TacticalMemory {
   pilotingGuideEn?: string;
   activeTurnPlan: string;
   activeTurnPlanRound: number;
+  openingPlaybookAttempted?: boolean;
   roundAssessment?: { key: string; boardKey: string; priority?: RoundPriorityStack };
   agreements: TacticalAgreement[];
   chatHistory: ChatMessage[];

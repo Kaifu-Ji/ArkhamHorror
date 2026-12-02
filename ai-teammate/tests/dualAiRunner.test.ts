@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { claimRunner, openCampaignBudget, readEvents } from '../src/dualAiPersistence.js';
 import { getPresetDeck, planUpgrade } from '../src/data/presetDecks.js';
 import { DUAL_AI_PRESET_IDS, hasCampaignUpgrade, modelBill, planCampaignUpgrade, questionGuard } from '../src/dualAiRunner.js';
 
@@ -85,10 +89,41 @@ test('runner carries forward its own unspent XP when the engine reports it as sp
 });
 
 test('loop guard isolates questions and aborts before submitting a sixth repeat', () => {
-  const guard = questionGuard();
+  const visits: [string, number][] = [];
+  const guard = questionGuard(5, visits);
   for (let i = 0; i < 5; i++) guard('seat 1: repeated question');
   guard('seat 2: repeated question');
-  assert.throws(() => guard('seat 1: repeated question'), /Loop guard/);
+  assert.throws(() => questionGuard(5, JSON.parse(JSON.stringify(visits)))('seat 1: repeated question'), /Loop guard/);
+});
+
+test('a crashed reservation still counts against later campaigns and its own resume', (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dual-ai-ledger-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'budget.json');
+  const first = openCampaignBudget(file, 0.01);
+  first.startRun('one', 5, 0);
+  first.reserve(3000)(2000);
+  first.reserve(5000);
+  const resumed = openCampaignBudget(file, 0.01);
+  resumed.startRun('one', 5, 0);
+  assert.deepEqual(resumed.totals, { authorizedUsd: 0.002, uncertainUsd: 0.005, capUsd: 0.01, runs: 1 });
+  assert.throws(() => resumed.startRun('two', 5, 0.003001), /budget cap/i);
+  assert.throws(() => resumed.reserve(3001), /budget cap/i);
+  for (const id of ['two', 'three', 'four', 'five']) resumed.startRun(id, 5, 0);
+  assert.throws(() => resumed.startRun('six', 5, 0), /start cap/);
+  assert.throws(() => openCampaignBudget(file, 10), /Invalid budget/);
+});
+
+test('a run refuses a second owner and restores only complete event records', (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dual-ai-journal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'events.jsonl');
+  const release = claimRunner(file);
+  assert.throws(() => claimRunner(file), /EEXIST/);
+  release();
+  claimRunner(file)();
+  writeFileSync(file, '{"type":"decision"}\n{"type":');
+  assert.deepEqual(readEvents(file), [{ type: 'decision' }]);
 });
 
 test('billing charges each model separately, discounts cache, and flags missing usage', () => {

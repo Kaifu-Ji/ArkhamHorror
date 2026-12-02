@@ -3,6 +3,7 @@ import timers from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { AppConfig, System2Provider } from '../config.js';
 import type { TokenUsage } from '../types/ai.js';
+import { meteredFetch, type ModelRequestMeter } from './modelRequestMeter.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_HTTP_RETRIES = 2;
@@ -32,6 +33,7 @@ async function withHttpRetries<T>(
   parentSignal: AbortSignal | undefined,
   consume: (response: Response, latencyMs: number) => Promise<T>,
   onThrottle?: () => void,
+  metering?: { meter: ModelRequestMeter; maxOutput: number; usage: (result: T) => TokenUsage | null },
 ): Promise<T> {
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([controller.signal, parentSignal]) : controller.signal;
@@ -42,23 +44,26 @@ async function withHttpRetries<T>(
   try {
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
-      const response = await fetch(url, { ...request, signal });
-      if (response.status === 429) onThrottle?.();
-      signal.throwIfAborted();
-      const elapsedMs = performance.now() - startedAt;
-      const retryable = response.status === 429 || (response.status >= 500 && response.status < 600);
-      if (retryable && attempt < MAX_HTTP_RETRIES) {
-        const delayMs = Math.ceil(Math.max(INITIAL_RETRY_DELAY_MS * 2 ** attempt, retryAfterMs(response.headers)));
-        if (elapsedMs + delayMs < timeoutMs) {
-          void response.body?.cancel().catch(() => undefined);
-          await timers.setTimeout(delayMs, undefined, { signal });
-          continue;
+      const result = await meteredFetch(url, { ...request, signal }, metering?.maxOutput ?? 0, metering?.meter, async (response) => {
+        if (response.status === 429) onThrottle?.();
+        signal.throwIfAborted();
+        const elapsedMs = performance.now() - startedAt;
+        const retryable = response.status === 429 || (response.status >= 500 && response.status < 600);
+        if (retryable && attempt < MAX_HTTP_RETRIES) {
+          const delay = Math.ceil(Math.max(INITIAL_RETRY_DELAY_MS * 2 ** attempt, retryAfterMs(response.headers)));
+          if (elapsedMs + delay < timeoutMs) {
+            void response.body?.cancel().catch(() => undefined);
+            return { kind: 'retry', delay } as const;
+          }
         }
+        return { kind: 'complete', value: await consume(response, Math.round(elapsedMs)) } as const;
+      }, (result) => result.kind === 'complete' ? metering?.usage(result.value) ?? null : null);
+      if (result.kind === 'retry') {
+        await timers.setTimeout(result.delay, undefined, { signal });
+        continue;
       }
-
-      const result = await consume(response, Math.round(elapsedMs));
       signal.throwIfAborted();
-      return result;
+      return result.value;
     }
   } catch (error) {
     signal.throwIfAborted();
@@ -71,6 +76,12 @@ async function withHttpRetries<T>(
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+}
+
+export interface CompletionOptions {
+  jsonMode?: boolean;
+  maxTokens?: number;
+  quick?: boolean;
 }
 
 export interface System2Response {
@@ -88,7 +99,7 @@ export interface System2Client {
   readonly provider: System2Provider;
   readonly modelName: string;
   readonly isConfigured: boolean;
-  complete(messages: LlmMessage[], opts?: { jsonMode?: boolean; maxTokens?: number }): Promise<System2Response>;
+  complete(messages: LlmMessage[], opts?: CompletionOptions): Promise<System2Response>;
 }
 
 export function extractJsonObject<T = Record<string, unknown>>(raw: string): T {
@@ -121,6 +132,7 @@ class AzureFoundrySystem2Client implements System2Client {
     private readonly cfg: AppConfig['system2'],
     private readonly signal?: AbortSignal,
     private readonly onThrottle?: () => void,
+    private readonly meter?: ModelRequestMeter,
   ) {}
 
   get modelName(): string {
@@ -172,7 +184,7 @@ class AzureFoundrySystem2Client implements System2Client {
 
   async complete(
     messages: LlmMessage[],
-    opts?: { jsonMode?: boolean; maxTokens?: number },
+    opts?: CompletionOptions,
   ): Promise<System2Response> {
     if (!this.isConfigured) {
       throw new Error('Azure Foundry System 2 is not configured');
@@ -211,6 +223,7 @@ class AzureFoundrySystem2Client implements System2Client {
       provider: this.provider,
       fallbackModel: deployment,
       onThrottle: this.onThrottle,
+      meter: this.meter,
     });
   }
 }
@@ -227,6 +240,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     private readonly signal?: AbortSignal,
     private readonly onThrottle?: () => void,
     private readonly reasoningEffort?: string,
+    private readonly meter?: ModelRequestMeter,
   ) {}
 
   get isConfigured(): boolean {
@@ -235,7 +249,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
 
   async complete(
     messages: LlmMessage[],
-    opts?: { jsonMode?: boolean; maxTokens?: number },
+    opts?: CompletionOptions,
   ): Promise<System2Response> {
     if (!this.isConfigured) {
       throw new Error(`${this.provider} System 2 provider is not configured (check API key/baseURL/model)`);
@@ -247,7 +261,8 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     const isReasoner = /reasoner|r1/i.test(this.modelName);
     const deepseek = this.provider === 'deepseek';
     const officialThinkingModel = deepseek && /^(?:deepseek-flash|deepseek-v4-pro)$/i.test(this.modelName);
-    const reasoning = isReasoner || deepseek && !/^deepseek-chat$/i.test(this.modelName);
+    const quick = Boolean(officialThinkingModel && opts?.quick);
+    const reasoning = !quick && (isReasoner || deepseek && !/^deepseek-chat$/i.test(this.modelName));
     const maxTokens = deepseek && reasoning
       ? Math.max(this.maxTokens, opts?.maxTokens ?? 0, DEEPSEEK_THINKING_MIN_TOKENS)
       : opts?.maxTokens ?? this.maxTokens;
@@ -260,7 +275,9 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     if (!isReasoner && !deepseek) {
       body.temperature = this.temperature;
     }
-    if (officialThinkingModel && this.reasoningEffort && /^(minimal|low|medium|high|xhigh|max|ultra)$/.test(this.reasoningEffort)) {
+    if (quick) {
+      body.thinking = { type: 'disabled' };
+    } else if (officialThinkingModel && this.reasoningEffort && /^(minimal|low|medium|high|xhigh|max|ultra)$/.test(this.reasoningEffort)) {
       body.reasoning_effort = this.reasoningEffort;
     }
     if (opts?.jsonMode) {
@@ -277,6 +294,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       provider: this.provider,
       fallbackModel: this.modelName,
       onThrottle: this.onThrottle,
+      meter: this.meter,
     };
     let first: System2Response | undefined;
     try {
@@ -285,7 +303,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       this.signal?.throwIfAborted();
       if (!deepseek || !reasoning || !isTimeout(error)) throw error;
     }
-    if (first && (!deepseek || first.finishReason !== 'length' || (first.text && !opts?.jsonMode))) return first;
+    if (first && (!deepseek || quick || first.finishReason !== 'length' || (first.text && !opts?.jsonMode))) return first;
 
     const retryBody: Record<string, unknown> = { ...body, max_tokens: officialThinkingModel ? maxTokens : maxTokens * 2 };
     if (officialThinkingModel) {
@@ -406,6 +424,7 @@ async function callOpenAiStyleEndpoint(params: {
   provider: System2Provider;
   fallbackModel: string;
   onThrottle?: () => void;
+  meter?: ModelRequestMeter;
 }): Promise<System2Response> {
   return withHttpRetries(params.url, {
     method: 'POST',
@@ -448,10 +467,13 @@ async function callOpenAiStyleEndpoint(params: {
       provider: params.provider,
       finishReason: data.choices?.[0]?.finish_reason,
     };
-  }, params.onThrottle);
+  }, params.onThrottle, params.meter ? {
+    meter: params.meter, maxOutput: Number(params.body.max_completion_tokens ?? params.body.max_tokens),
+    usage: (result) => result.usage,
+  } : undefined);
 }
 
-export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal, onThrottle?: () => void): System2Client {
+export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal, onThrottle?: () => void, meter?: ModelRequestMeter): System2Client {
   switch (cfg.provider) {
     case 'deepseek':
       return new OpenAiCompatibleSystem2Client(
@@ -465,6 +487,7 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
         signal,
         onThrottle,
         cfg.reasoningEffort,
+        meter,
       );
     case 'gemini':
       return new GeminiSystem2Client(cfg, signal);
@@ -481,6 +504,6 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
       );
     case 'azure-foundry':
     default:
-      return new AzureFoundrySystem2Client(cfg, signal, onThrottle);
+      return new AzureFoundrySystem2Client(cfg, signal, onThrottle, meter);
   }
 }

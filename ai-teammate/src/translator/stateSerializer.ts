@@ -343,7 +343,7 @@ export function serializeGameState(
           : cost?.tag === 'SameLocationGroupClueCost' ? Math.max(0, ...clueTotals.values())
           : eligible.reduce((sum, i) => sum + tokenCount(i.tokens, 'Clue'), 0);
         const deficit = Math.max(0, required - spendable);
-        clueObjective = `team spendable clues ${spendable} / required ${required} (need ${deficit} more)${title ? ` at ${title}` : ''}${deficit > 0 ? ' — NOT sufficient to advance yet' : '; verify printed timing, location and other restrictions'}`;
+        clueObjective = `team spendable clues ${spendable} / required ${required} (need ${deficit} more)${title ? ` at ${title}` : ''}${deficit > 0 ? ' — NOT sufficient to advance yet' : '; clue cost ready: reserve these clues, maintain required position and take the legal objective when its window opens'}`;
       }
     }
     const abilities = actText.split(' / ').filter((line) => /^\s*\[(Action|Fast|Reaction)\]/i.test(line));

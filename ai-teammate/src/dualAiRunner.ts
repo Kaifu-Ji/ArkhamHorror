@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync, truncateSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import WebSocket from 'ws';
 import { loadConfig } from './config.js';
@@ -13,6 +13,7 @@ import { PRESET_DECKS, planUpgrade } from './data/presetDecks.js';
 import { DecisionRouter, type BrainDecisionOutcome } from './brain/decisionRouter.js';
 import { SystemOneClient } from './brain/systemOneClient.js';
 import { createSystem2Client } from './brain/systemTwoClient.js';
+import type { ModelRequestMeter } from './brain/modelRequestMeter.js';
 import { DecisionLogger } from './memory/decisionLogger.js';
 import { TacticalMemoryStore } from './memory/tacticalMemory.js';
 import { TurnNarrator, isMeaningfulAction } from './memory/turnNarrator.js';
@@ -20,6 +21,7 @@ import { formatQuestion } from './translator/choiceFormatter.js';
 import { serializeGameState } from './translator/stateSerializer.js';
 import type { TokenUsage } from './types/ai.js';
 import type { ArkhamDBDecklist, RawGame, RawQuestion } from './types/arkham.js';
+import { claimRunner, openCampaignBudget, readEvents, writeCheckpoint } from './dualAiPersistence.js';
 
 export { planUpgrade } from './data/presetDecks.js';
 
@@ -47,11 +49,13 @@ export function hasCampaignUpgrade(seats: readonly CampaignUpgradeSeat[], invest
   });
 }
 
-export function questionGuard(limit = 5) {
-  const visits = new Map<string, number>();
+export function questionGuard(limit = 5, visits: [string, number][] = []) {
   return (key: string) => {
-    const count = (visits.get(key) ?? 0) + 1;
-    visits.set(key, count);
+    const hash = createHash('sha256').update(key).digest('hex');
+    const index = visits.findIndex(([seen]) => seen === hash);
+    const count = index < 0 ? 1 : visits.splice(index, 1)[0][1] + 1;
+    visits.push([hash, count]);
+    if (visits.length > 100) visits.shift();
     if (count > limit) throw new Error('Loop guard: same board and question seen more than five times');
   };
 }
@@ -76,6 +80,7 @@ function latency(values: number[]) {
 type ModelCall = {
   seat: number; scenario: string; tier: 'L1' | 'L2'; ms: number;
   usage: TokenUsage | null; model?: string; error?: string; finishReason?: string; completionAttempts?: number; timedOutAttempts?: number;
+  usd?: number | null;
 };
 
 export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
@@ -85,7 +90,8 @@ export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
     const input = usage.reduce((sum, u) => sum + u.inputTokens, 0);
     const output = usage.reduce((sum, u) => sum + u.outputTokens, 0);
     const cached = usage.reduce((sum, u) => sum + (u.cachedInputTokens ?? 0), 0);
-    const usd = tier === 'L1' ? input * 0.042 / 1e6
+    const usd = rows.some((c) => c.usd != null) ? rows.reduce((total, c) => total + (c.usd ?? 0), 0)
+      : tier === 'L1' ? input * 0.042 / 1e6
       : provider === 'azure-foundry' ? (input - cached + cached * 0.05 + output * 5) / 1e6 : null;
     return [tier, {
       ...latency(rows.map((c) => c.ms)), input, output, cached, usd, aud: usd === null ? null : usd * 1.42,
@@ -101,7 +107,33 @@ export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
 type Decision = {
   seat: number; scenario: string; step: number; tier: BrainDecisionOutcome['tier']; ms: number;
   reason: string | null; phase: string; prompt: string; label: string; reasoning: string;
+  mutation?: string;
 };
+
+type RunCheckpoint = {
+  id: string; backend: string; difficulty: 'Standard' | 'Hard'; presetIds: string[];
+  provider: string; model: string; reasoningEffort: string;
+  seconds: number; maxSteps: number; gameId?: string; joined: boolean; ended?: boolean;
+  activeMs: number; scenario: string; rounds: number; phase?: string;
+  budgetFile?: string; maxUsd?: number;
+  dockerStats: boolean; creationStartedAt?: number; joinStartedAt?: number; visits: [string, number][];
+  scenarios: Record<string, ReturnType<typeof snapshot>>; elapsed: Record<string, number>;
+  upgradesRequested: string[]; passwords: string[];
+  seats: Array<{ deck: ArkhamDBDecklist; xpSpent: number }>;
+  pending?: { event: Decision; sentAt: number; question: string; addsUpgradeStep: boolean; upgrade?: { deck: ArkhamDBDecklist; xpSpent: number } };
+};
+
+function billedMicros(tier: ModelCall['tier'], provider: string, usage: TokenUsage, peak = false) {
+  const cached = usage.cachedInputTokens ?? 0;
+  if (tier === 'L1') return (usage.inputTokens - cached) * 0.042 + cached * 0.042;
+  if (provider === 'deepseek') return ((usage.inputTokens - cached) * 0.15 + cached * 0.003 + usage.outputTokens * 0.6) * (peak ? 2 : 1);
+  return usage.inputTokens - cached + cached * 0.05 + usage.outputTokens * 5;
+}
+
+function deepseekPeak(now: Date) {
+  const day = now.getUTCDay(), hour = now.getUTCHours();
+  return day > 0 && day < 6 && (hour >= 1 && hour < 4 || hour >= 6 && hour < 10);
+}
 
 function decisionStats(rows: Decision[]) {
   const count = rows.length;
@@ -156,56 +188,146 @@ async function main() {
     'seat-1': { type: 'string', default: DUAL_AI_PRESET_IDS[0] },
     'seat-2': { type: 'string', default: DUAL_AI_PRESET_IDS[1] },
     'docker-stats': { type: 'boolean', default: false },
+    resume: { type: 'string' },
+    'budget-file': { type: 'string' },
+    'max-usd': { type: 'string', default: '10' },
+    'min-remaining-usd': { type: 'string', default: '0' },
   } });
-  const difficulty = values.difficulty;
-  const presets = [values['seat-1'], values['seat-2']].map((id) => {
+  const cfg = loadConfig();
+  const resumeDir = values.resume ? path.resolve(values.resume) : undefined;
+  const storage = fileURLToPath(new URL('../data', import.meta.url));
+  const assertRunDir = (dir: string) => {
+    const relative = path.relative(storage, dir);
+    if (relative.startsWith('..') || path.isAbsolute(relative) || !path.basename(dir).startsWith('dual-ai-')) {
+      throw new Error('Dual-AI run must stay under ai-teammate/data');
+    }
+  };
+  if (resumeDir) {
+    assertRunDir(resumeDir);
+    if (!existsSync(path.join(resumeDir, 'checkpoint.json'))) throw new Error('No checkpoint in requested run directory');
+    process.once('exit', claimRunner(path.join(resumeDir, 'checkpoint')));
+  }
+  const prior: RunCheckpoint | undefined = resumeDir
+    ? JSON.parse(readFileSync(path.join(resumeDir, 'checkpoint.json'), 'utf8')) : undefined;
+  if (prior?.ended) throw new Error('Campaign already completed');
+  const difficulty = prior?.difficulty ?? values.difficulty;
+  const presets = (prior?.presetIds ?? [values['seat-1'], values['seat-2']]).map((id) => {
     const preset = PRESET_DECKS.find((entry) => entry.id === id);
     if (!preset) throw new Error(`Unknown preset ID: ${id}`);
     return preset;
   });
   if (presets[0].investigatorCode === presets[1].investigatorCode) throw new Error('Dual-AI seats require different investigators');
   if (difficulty !== 'Standard' && difficulty !== 'Hard') throw new Error('--difficulty must be Standard or Hard');
-  const seconds = integerFlag('max-seconds', values['max-seconds'], 3600);
-  const maxSteps = integerFlag('max-steps', values['max-steps'], 2000);
-  const cfg = loadConfig();
-  const backend = process.env.ARKHAM_BACKEND_URL || 'http://localhost:3080';
+  const seconds = prior?.seconds ?? integerFlag('max-seconds', values['max-seconds'], 3600);
+  const maxSteps = prior?.maxSteps ?? integerFlag('max-steps', values['max-steps'], 2000);
+  const backend = prior?.backend ?? (process.env.ARKHAM_BACKEND_URL || 'http://localhost:3080');
   const base = new URL(backend);
   if (!['http:', 'https:'].includes(base.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname) || base.port === '3110') {
     throw new Error('Dual-AI runner requires a loopback Arkham web backend distinct from port 3110');
   }
   if (!['azure-foundry', 'deepseek'].includes(cfg.system2.provider)) throw new Error('Dual-AI runner supports Azure Foundry and DeepSeek System 2');
   const started = performance.now();
-  const deadline = AbortSignal.timeout(seconds * 1000);
-  const id = randomBytes(6).toString('hex');
-  const dir = path.join(path.resolve(values['output-dir'] ?? cfg.dataDir), `dual-ai-${id}`);
-  mkdirSync(dir, { recursive: true });
+  const remainingMs = seconds * 1000 - (prior?.activeMs ?? 0);
+  if (remainingMs <= 0) throw new Error(`Wall-clock cap of ${seconds}s reached in prior segments`);
+  const deadline = AbortSignal.timeout(Math.ceil(remainingMs));
+  const id = prior?.id ?? randomBytes(6).toString('hex');
+  const dir = resumeDir ?? path.join(path.resolve(values['output-dir'] ?? cfg.dataDir), `dual-ai-${id}`);
+  assertRunDir(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!prior) process.once('exit', claimRunner(path.join(dir, 'checkpoint')));
+  const system2Model = cfg.system2.provider === 'azure-foundry' ? cfg.system2.azureFoundry.deployment : cfg.system2.deepseek.model;
+  if (cfg.system2.provider === 'deepseek' ? system2Model !== 'deepseek-flash' : !/gpt-6[-.]1-terra$/i.test(system2Model)) {
+    throw new Error('No runner pricing configured for this System 2 model');
+  }
+  if (prior && (prior.provider !== cfg.system2.provider || prior.model !== system2Model || prior.reasoningEffort !== cfg.system2.reasoningEffort)) {
+    throw new Error('Resume requires the original System 2 provider, model and reasoning effort');
+  }
+  const checkpointFile = path.join(dir, 'checkpoint.json');
+  const budgetFile = prior?.budgetFile ?? (values['budget-file'] ? path.resolve(values['budget-file']) : undefined);
+  const maxUsd = prior?.maxUsd ?? Number(values['max-usd']);
+  if (budgetFile && (path.relative(storage, path.dirname(budgetFile)) !== '' || !path.basename(budgetFile).endsWith('.json'))) {
+    throw new Error('Shared budget ledger must be directly under the local data directory');
+  }
+  const cp: RunCheckpoint = prior ?? {
+    id, backend: base.origin, difficulty, presetIds: presets.map((p) => p.id),
+    provider: cfg.system2.provider, model: system2Model, reasoningEffort: cfg.system2.reasoningEffort,
+    seconds, maxSteps, budgetFile, maxUsd, joined: false, activeMs: 0, scenario: campaignScenarios[0], rounds: 0,
+    scenarios: {}, elapsed: {}, upgradesRequested: [], passwords: presets.map(() => randomBytes(24).toString('hex')),
+    seats: presets.map((preset) => ({ deck: preset.decklist, xpSpent: 0 })),
+    dockerStats: values['docker-stats'], visits: [],
+  };
+  writeCheckpoint(checkpointFile, cp);
+  const priorActiveMs = cp.activeMs;
+  const eventFile = path.join(dir, 'events.jsonl');
+  if (prior && existsSync(eventFile)) {
+    const raw = readFileSync(eventFile);
+    if (raw[raw.length - 1] !== 10) truncateSync(eventFile, raw.lastIndexOf(10) + 1);
+  }
+  const ledger = budgetFile ?? path.join(dir, 'budget.json');
+  process.once('exit', claimRunner(ledger));
+  const budget = openCampaignBudget(ledger, maxUsd);
+  budget.startRun(id, budgetFile ? 5 : 1, Number(values['min-remaining-usd']));
   const log = (type: string, detail: object) => {
-    appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ type, timestamp: new Date().toISOString(), ...detail })}\n`);
+    appendFileSync(eventFile, `${JSON.stringify({ type, timestamp: new Date().toISOString(), ...detail })}\n`);
   };
   const db = new CardDb({
     cardsEnPath: cfg.cardsEnPath, cardsZhPath: cfg.cardsZhPath,
     localesEnDir: cfg.localesEnDir, localesZhDir: cfg.localesZhDir,
   });
-  const calls: ModelCall[] = [];
-  const decisions: Decision[] = [];
+  const events = readEvents<({ type: 'model' } & ModelCall) | ({ type: 'decision' } & Decision) | { type: 'compute' }>(eventFile);
+  const calls: ModelCall[] = events.filter((event) => event.type === 'model');
+  const decisions: Decision[] = events.filter((event) => event.type === 'decision');
   let spectatorSocket: WebSocket | undefined;
-  let gameId: string | undefined;
-  let scenario = campaignScenarios[0];
-  const scenarios: Record<string, ReturnType<typeof snapshot>> = {};
-  const upgradesRequested = new Set<string>();
-  const elapsed: Record<string, number> = {};
+  let gameId = cp.gameId;
+  let scenario = cp.scenario;
+  const scenarios = cp.scenarios;
+  const upgradesRequested = new Set(cp.upgradesRequested);
+  const elapsed = cp.elapsed;
   let scenarioStarted = started;
-  let submitted = 0;
-  let rounds = 0;
-  let phase: string | undefined;
+  let submitted = decisions.length;
+  let rounds = cp.rounds;
+  let phase = cp.phase;
   let lastGame: RawGame | undefined;
   let lastScenarioSteps: number | undefined;
   let status = 'stopped';
   let failure: string | undefined;
+  let budgetFailure: unknown;
+  const meter = (tier: ModelCall['tier']): ModelRequestMeter => (body, maxOutputTokens) => {
+    const protect = <T>(run: () => T): T => {
+      if (budgetFailure) throw budgetFailure;
+      try { return run(); } catch (error) {
+        budgetFailure = error;
+        throw error;
+      }
+    };
+    const bounds = { inputTokens: Buffer.byteLength(body) + 4096, outputTokens: maxOutputTokens };
+    const settle = protect(() => budget.reserve(Math.ceil(billedMicros(tier, cfg.system2.provider, bounds, true))));
+    return (usage) => protect(() => settle(usage ? Math.ceil(billedMicros(tier, cfg.system2.provider, usage, true)) : null));
+  };
 
-  async function measure<T extends Pick<ModelCall, 'usage' | 'finishReason' | 'completionAttempts' | 'timedOutAttempts'> & { model: string }>(seat: number, tier: ModelCall['tier'], run: () => Promise<T>) {
+  function checkpoint() {
+    Object.assign(cp, { gameId, scenario, rounds, phase, upgradesRequested: [...upgradesRequested], activeMs: priorActiveMs + performance.now() - started });
+    writeCheckpoint(checkpointFile, cp);
+  }
+
+  function recordDecision(event: Decision) {
+    if (!decisions.some((previous) => previous.mutation === event.mutation)) {
+      decisions.push(event);
+      submitted++;
+      log('decision', event);
+    }
+  }
+
+  const waitForPreviousWrite = (sentAt: number) => sleep(
+    Math.max(0, sentAt + 31_000 - Date.now()), undefined, { signal: deadline },
+  );
+
+  async function measure<T extends Pick<ModelCall, 'usage' | 'finishReason' | 'completionAttempts' | 'timedOutAttempts'> & { model: string }>(
+    seat: number, tier: ModelCall['tier'], run: () => Promise<T>,
+  ) {
     deadline.throwIfAborted();
     const t = performance.now();
+    const date = new Date();
     let response: T | undefined;
     let error: string | undefined;
     try {
@@ -216,7 +338,8 @@ async function main() {
       throw e;
     } finally {
       const { usage = null, model, finishReason, completionAttempts, timedOutAttempts } = response ?? {};
-      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, timedOutAttempts, ms: performance.now() - t, error };
+      const usd = usage ? billedMicros(tier, cfg.system2.provider, usage, deepseekPeak(date)) / 1e6 : null;
+      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, timedOutAttempts, usd, ms: performance.now() - t, error };
       calls.push(entry);
       log('model', entry);
     }
@@ -225,13 +348,14 @@ async function main() {
   const roundMemory = new TacticalMemoryStore(path.join(dir, 'round-assessment'));
   const seats = presets.map((preset, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
-    const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
-    const system2 = createSystem2Client(cfg.system2, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L2', status: 429 }));
+    const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }), meter('L1'));
+    const system2 = createSystem2Client(cfg.system2, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L2', status: 429 }), meter('L2'));
     if (!system1.isEnabled || !system2.isConfigured) throw new Error('Both live model deployments must be configured');
     const memory = new TacticalMemoryStore(path.join(dir, `seat-${n + 1}`));
     return {
-      n: n + 1, playerId: '', preset, deck: preset.decklist, xpSpent: 0,
-      api: new ArkhamApiClient(base.origin, name, `${name}@local.arkham`, randomBytes(24).toString('hex'), deadline),
+      n: n + 1, playerId: '', preset, get deck() { return cp.seats[n].deck; }, set deck(deck) { cp.seats[n].deck = deck; },
+      get xpSpent() { return cp.seats[n].xpSpent; }, set xpSpent(xp) { cp.seats[n].xpSpent = xp; },
+      api: new ArkhamApiClient(base.origin, name, `${name}@local.arkham`, cp.passwords[n], deadline),
       memory, narrator: new TurnNarrator(),
       router: new DecisionRouter(cfg, {
         isEnabled: system1.isEnabled, deploymentName: system1.deploymentName,
@@ -243,8 +367,8 @@ async function main() {
     };
   });
   const partner = (n: number) => seats[n === 1 ? 1 : 0];
-  const guard = questionGuard();
-  const compute: object[] = [];
+  const guard = questionGuard(5, cp.visits);
+  const compute: object[] = events.filter((event) => event.type === 'compute');
   let prevCpu = process.cpuUsage();
   let prevSample = performance.now();
   let sampling: Promise<void> | undefined;
@@ -255,7 +379,7 @@ async function main() {
     const node = { cpuPercent: (cpu.user + cpu.system) / ((now - prevSample) * 10), rssMiB: process.memoryUsage.rss() / 2 ** 20 };
     prevSample = now;
     let docker: unknown;
-    if (values['docker-stats']) {
+    if (cp.dockerStats) {
       try {
         const { stdout } = await exec('docker', [
           'stats', '--no-stream', '--format', '{{json .}}', 'arkham-local-ai-web-1', 'arkham-local-ai-db-1',
@@ -275,10 +399,31 @@ async function main() {
 
   try {
     await Promise.all(seats.map(({ api }) => api.ensureAuthenticated()));
-    gameId = await seats[0].api.createCampaign(difficulty, `Dual AI ${difficulty} ${id}`);
+    if (!gameId) {
+      const name = `Dual AI ${difficulty} ${id}`;
+      if (cp.creationStartedAt) {
+        await waitForPreviousWrite(cp.creationStartedAt);
+        gameId = await seats[0].api.findCampaign(name);
+      }
+      if (!gameId) {
+        cp.creationStartedAt = Date.now();
+        checkpoint();
+        gameId = await seats[0].api.createCampaign(difficulty, name);
+      }
+      checkpoint();
+      log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn), presetIds: presets.map((p) => p.id), models: seats[0].router.modelsInfo });
+    } else log('resume', { gameId, submitted, budget: budget.totals });
     console.log(`[dual-ai] Game ${gameId} | ${dir}`);
-    log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn), presetIds: presets.map((p) => p.id), models: seats[0].router.modelsInfo });
-    await seats[1].api.joinGame(gameId);
+    if (!cp.joined) {
+      if (cp.joinStartedAt) await waitForPreviousWrite(cp.joinStartedAt);
+      if (!await seats[1].api.findGame(gameId)) {
+        cp.joinStartedAt = Date.now();
+        checkpoint();
+        await seats[1].api.joinGame(gameId);
+      }
+      cp.joined = true;
+      checkpoint();
+    }
     const wsUrl = new URL(`/api/v1/arkham/games/${gameId}`, base);
     wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
     const token = seats[0].api.getToken();
@@ -292,13 +437,32 @@ async function main() {
     if (!seats[0].playerId || !seats[1].playerId || seats[0].playerId === seats[1].playerId) {
       throw new Error('Backend did not assign two different player IDs');
     }
+    if (cp.pending) await waitForPreviousWrite(cp.pending.sentAt);
     for (;;) {
+      if (budgetFailure) throw budgetFailure;
       deadline.throwIfAborted();
       const game = (await seats[0].api.fetchGame(gameId)).game;
       lastGame = game;
+      if (cp.pending) {
+        const { event, question, upgrade, addsUpgradeStep } = cp.pending;
+        const seat = seats[event.seat - 1];
+        const applied = decisions.some((d) => d.mutation === event.mutation)
+          || game.scenarioSteps !== event.step || JSON.stringify(game.question[seat.playerId]) !== question;
+        if (applied) {
+          if (upgrade) {
+            seat.deck = upgrade.deck;
+            seat.xpSpent = upgrade.xpSpent;
+          }
+          if (addsUpgradeStep) upgradesRequested.add(event.scenario);
+          recordDecision(event);
+        }
+        log('reconcile', { scenario, step: event.step, seat: seat.n, applied, mutation: event.mutation });
+        cp.pending = undefined;
+        checkpoint();
+      }
       const nextScenario = currentScenario(game);
       if (nextScenario && scenario !== nextScenario) {
-        elapsed[scenario] = performance.now() - scenarioStarted;
+        elapsed[scenario] = (elapsed[scenario] ?? 0) + performance.now() - scenarioStarted;
         scenarioStarted = performance.now();
         scenario = nextScenario;
         rounds = 0;
@@ -333,7 +497,7 @@ async function main() {
           sync(seat.n, summary.summaryZh);
         }
       }
-      if (game.gameState.tag === 'IsOver') { status = 'completed'; break; }
+      if (game.gameState.tag === 'IsOver') { status = 'completed'; cp.ended = true; break; }
       if (submitted >= maxSteps) throw new Error(`Submission cap of ${maxSteps} reached`);
       const candidate = seats.flatMap((seat) => {
         const raw = game.question[seat.playerId];
@@ -360,19 +524,28 @@ async function main() {
       }
       lastScenarioSteps = game.scenarioSteps;
       const t = performance.now();
-      let decisionMs: number;
-      let outcome: Pick<BrainDecisionOutcome, 'tier' | 'selectedLabelZh' | 'reasoningZh' | 'escalationReason'>;
+      const eventFor = (outcome: Pick<BrainDecisionOutcome, 'tier' | 'selectedLabelZh' | 'reasoningZh' | 'escalationReason'>): Decision => ({
+        seat: seat.n, scenario, step: game.scenarioSteps, tier: outcome.tier, ms: performance.now() - t,
+        reason: outcome.escalationReason, phase: game.phase, prompt: question.promptEn, label: outcome.selectedLabelZh,
+        reasoning: outcome.reasoningZh, mutation: randomBytes(8).toString('hex'),
+      });
+      function recordIntent(event: Decision, addsUpgradeStep = false, upgrade?: NonNullable<RunCheckpoint['pending']>['upgrade']) {
+        if (budgetFailure) throw budgetFailure;
+        deadline.throwIfAborted();
+        cp.pending = { event, sentAt: Date.now(), question: JSON.stringify(raw), addsUpgradeStep, upgrade };
+        checkpoint();
+      }
+      let event: Decision;
       if (questionTag === 'ChooseUpgradeDeck') {
         const inv = Object.values(game.investigators).find((i) => i.playerId === seat.playerId);
         if (!inv) throw new Error(`No investigator for seat ${seat.n}'s upgrade prompt`);
         const upgrade = planCampaignUpgrade(seat, inv);
-        decisionMs = performance.now() - t;
-        deadline.throwIfAborted();
+        event = eventFor({ tier: 'L0', selectedLabelZh: `卡组升级：${upgrade.added.map((c) => db.getCardNameEn(c)).join(', ') || '保留原组'}`,
+          reasoningZh: `可用 XP ${upgrade.availableXp}，购买花费 ${upgrade.spent} XP`, escalationReason: null });
+        recordIntent(event, false, { deck: upgrade.deck, xpSpent: seat.xpSpent + upgrade.spent });
         await seat.api.upgradeDeck(gameId, inv.id, upgrade.added.length ? upgrade.deck : undefined);
         seat.deck = upgrade.deck;
         seat.xpSpent += upgrade.spent;
-        outcome = { tier: 'L0', selectedLabelZh: `卡组升级：${upgrade.added.map((c) => db.getCardNameEn(c)).join(', ') || '保留原组'}`,
-          reasoningZh: `可用 XP ${upgrade.availableXp}，购买花费 ${upgrade.spent} XP`, escalationReason: null };
       } else {
         if (question.kind === 'unsupported') throw new Error(`Seat ${seat.n}: ${question.reasonZh}`);
         const state = serializeGameState(game, seat.playerId, db, seat.deck);
@@ -381,7 +554,7 @@ async function main() {
           tier: 'L0' as const, answerPayload: question.buildAnswer(seat.deck),
           selectedLabelZh: seat.preset.investigatorNameZh, reasoningZh: seat.preset.summaryZh, escalationReason: null,
         } : await seat.router.decide(ownMemory, game.scenarioSteps, state, question, true);
-        outcome = selected;
+        let addsUpgradeStep = false;
         if (questionTag === 'ContinueCampaign' && selected.answerPayload.tag === 'CampaignStepAnswer') {
           const next = selected.answerPayload.contents;
           const campaign = game.campaign ?? game.mode?.These?.[0] ?? game.mode?.This;
@@ -392,15 +565,16 @@ async function main() {
           if (mayUpgrade && !upgradesRequested.has(scenario) &&
             hasCampaignUpgrade(seats, Object.values(game.investigators)) &&
             ['ScenarioStep', 'ScenarioStepWithOptions'].includes(next.tag)) {
-            upgradesRequested.add(scenario);
+            addsUpgradeStep = true;
             selected.answerPayload = { tag: 'CampaignStepAnswer', contents: {
               tag: 'UpgradeDeckStep', contents: { tag: 'ContinueCampaignStep', contents: { canUpgradeDecks: true, nextStep: next } },
             } };
           }
         }
-        decisionMs = performance.now() - t;
-        deadline.throwIfAborted();
+        event = eventFor(selected);
+        recordIntent(event, addsUpgradeStep);
         await seat.api.submitAnswerHttp(gameId, selected.answerPayload);
+        if (addsUpgradeStep) upgradesRequested.add(scenario);
         if (selected.escalationReason === 'start_of_turn_3_action_planning') {
           const plan = seat.memory.getOrCreate(ownMemory).activeTurnPlan;
           if (plan) sync(seat.n, plan);
@@ -410,11 +584,9 @@ async function main() {
           seat.narrator.recordMeaningfulAction({ ...game, id: ownMemory }, seat.playerId, db, selected.selectedLabelZh, selected.tier);
         }
       }
-      const event = { seat: seat.n, scenario, step: game.scenarioSteps, tier: outcome.tier, ms: decisionMs,
-        reason: outcome.escalationReason, phase: game.phase, prompt: question.promptEn, label: outcome.selectedLabelZh, reasoning: outcome.reasoningZh };
-      submitted++;
-      decisions.push(event);
-      log('decision', event);
+      recordDecision(event);
+      cp.pending = undefined;
+      checkpoint();
       if (submitted % 25 === 0) console.log(`[dual-ai] ${scenario}: ${submitted} submissions; step ${game.scenarioSteps}`);
     }
   } catch (e) {
@@ -425,7 +597,8 @@ async function main() {
     clearInterval(sampler);
     spectatorSocket?.terminate();
     await sampling;
-    elapsed[scenario] = performance.now() - scenarioStarted;
+    elapsed[scenario] = (elapsed[scenario] ?? 0) + performance.now() - scenarioStarted;
+    checkpoint();
     const scopes = [null, ...new Set([...Object.keys(scenarios), ...decisions.map((d) => d.scenario), ...calls.map((d) => d.scenario)])];
     const stats = Object.fromEntries(scopes.map((code) => [code ?? 'total', Object.fromEntries([null, 1, 2].map((n) => [
       n ?? 'both', {
@@ -434,7 +607,7 @@ async function main() {
       },
     ]))]));
     writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({
-      status, failure, gameId, difficulty, submitted, models: seats[0].router.modelsInfo, elapsedMs: performance.now() - started,
+      status, failure, gameId, difficulty, submitted, models: seats[0].router.modelsInfo, elapsedMs: cp.activeMs, budget: budget.totals,
       elapsedByScenarioMs: elapsed, lastBoard: lastGame && snapshot(lastGame, rounds, seats), scenarios, stats, compute,
     }, null, 2));
     console.log(`[dual-ai] ${status} | ${path.join(dir, 'summary.json')}`);

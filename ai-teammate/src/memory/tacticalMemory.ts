@@ -219,6 +219,12 @@ export class TacticalMemoryStore {
     return entry;
   }
 
+  markOpeningPlaybookAttempted(gameId: string) {
+    const mem = this.getOrCreate(gameId);
+    mem.openingPlaybookAttempted = true;
+    this.save(mem);
+  }
+
   setRoundAssessment(gameId: string, assessment: NonNullable<TacticalMemory['roundAssessment']>) {
     const mem = this.getOrCreate(gameId);
     mem.roundAssessment = assessment;

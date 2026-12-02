@@ -111,6 +111,8 @@ test('one public round assessment reaches both seats and refreshes only on a new
     const q = makeChoiceQuestion();
     assert.equal((await first.decide('g1', 1, board('start', 'Act 1', false), q, true)).tier, 'L1');
     assert.equal(assessments, 0);
+    assert.equal((await first.decide('g1', 2, board(), { ...q, options: [q.options[0]] }, true)).tier, 'L0');
+    assert.equal(assessments, 0, 'a one-option confirmation must not wait for a round assessment');
     assert.equal((await first.decide('g1', 2, board(), q, true)).tier, 'L1');
     assert.equal((await second.decide('g1', 3, board(), q, true)).tier, 'L1');
     assert.equal(assessments, 1);

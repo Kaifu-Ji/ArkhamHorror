@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { AppConfig } from '../config.js';
 import type { TokenUsage } from '../types/ai.js';
 import type { FormattedOption } from '../translator/choiceFormatter.js';
+import { meteredFetch, type ModelRequestMeter } from './modelRequestMeter.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +53,7 @@ export class SystemOneClient {
     private readonly cfg: AppConfig['system1'],
     private readonly signal?: AbortSignal,
     private readonly onThrottle?: () => void,
+    private readonly meter?: ModelRequestMeter,
   ) {}
 
   get isEnabled(): boolean {
@@ -169,29 +171,41 @@ export class SystemOneClient {
         body: JSON.stringify(body),
         signal,
       };
-      let res = await fetch(url, request);
-      for (let attempt = 0; res.status === 429; attempt++) {
-        this.onThrottle?.();
-        if (attempt === 2) break;
-        const milliseconds = res.headers.get('retry-after-ms') ?? res.headers.get('x-ms-retry-after-ms');
-        const retryAfter = res.headers.get('retry-after');
-        const delay = milliseconds ? Number(milliseconds)
-          : retryAfter ? (/^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
-          : NaN;
-        const wait = Number.isFinite(delay) ? Math.max(100, delay) : 500 * 2 ** attempt;
-        if (performance.now() - t0 + wait >= this.cfg.timeoutMs) break;
-        await res.body?.cancel();
-        await sleep(wait, undefined, { signal });
-        res = await fetch(url, request);
+      const parseUsage = (payload: SystemOneApiResponse) => payload.usage ? {
+        inputTokens: payload.usage.input_tokens ?? 0,
+        outputTokens: payload.usage.output_tokens ?? 0,
+      } : null;
+      let payload: SystemOneApiResponse;
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        const result = await meteredFetch(url, request, 0, this.meter, async (res) => {
+          if (res.status === 429) {
+            this.onThrottle?.();
+            const milliseconds = res.headers.get('retry-after-ms') ?? res.headers.get('x-ms-retry-after-ms');
+            const retryAfter = res.headers.get('retry-after');
+            const delay = milliseconds ? Number(milliseconds)
+              : retryAfter ? (/^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
+              : NaN;
+            const wait = Number.isFinite(delay) ? Math.max(100, delay) : 500 * 2 ** attempt;
+            if (attempt < 2 && performance.now() - t0 + wait < this.cfg.timeoutMs) {
+              await res.body?.cancel();
+              return { wait } as const;
+            }
+          }
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            throw new Error(`SystemOne HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+          }
+          return { payload: await res.json() as SystemOneApiResponse } as const;
+        }, (result) => result.payload ? parseUsage(result.payload) : null);
+        if (result.payload) {
+          payload = result.payload;
+          break;
+        }
+        await sleep(result.wait, undefined, { signal });
       }
 
       const latencyMs = Math.round(performance.now() - t0);
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`SystemOne HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-      }
-
-      const payload = (await res.json()) as SystemOneApiResponse;
       const choiceAns = payload.answers?.best_choice;
       if (!choiceAns || !keyToAnswerIndex.has(choiceAns.choice)) {
         throw new Error(`SystemOne returned invalid choice: ${JSON.stringify(choiceAns)}`);
@@ -212,12 +226,7 @@ export class SystemOneClient {
         riskScore,
         escalateProbability,
         latencyMs,
-        usage: payload.usage
-          ? {
-              inputTokens: payload.usage.input_tokens ?? 0,
-              outputTokens: payload.usage.output_tokens ?? 0,
-            }
-          : null,
+        usage: parseUsage(payload),
         model: payload.model || this.cfg.deployment,
       };
     } finally {

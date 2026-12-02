@@ -116,6 +116,14 @@ export class ArkhamApiClient {
     if (!res.ok) throw new Error(`Upgrade deck failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }
 
+  async findCampaign(name: string): Promise<string | undefined> {
+    const res = await this.authRequest('/api/v1/arkham/games');
+    if (!res.ok) throw new Error(`List own campaigns failed (${res.status})`);
+    const matches = (await res.json() as { id: string; name: string }[]).filter((game) => game.name === name);
+    if (matches.length > 1) throw new Error('Multiple campaigns match this runner checkpoint');
+    return matches[0]?.id;
+  }
+
   async joinGame(gameId: string): Promise<RawGame> {
     const res = await this.authRequest(`/api/v1/arkham/games/${gameId}/join`, {
       method: 'PUT',
@@ -127,15 +135,22 @@ export class ArkhamApiClient {
     return (await res.json()) as RawGame;
   }
 
-  async fetchGame(gameId: string): Promise<FetchGameResponse> {
+  async findGame(gameId: string): Promise<FetchGameResponse | undefined> {
     const res = await this.authRequest(`/api/v1/arkham/games/${gameId}?_=${Date.now()}`, {
       method: 'GET',
     });
+    if (res.status === 404) return undefined;
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(`Fetch game ${gameId} failed (${res.status}): ${body.slice(0, 300)}`);
     }
     return (await res.json()) as FetchGameResponse;
+  }
+
+  async fetchGame(gameId: string): Promise<FetchGameResponse> {
+    const result = await this.findGame(gameId);
+    if (!result) throw new Error(`Game ${gameId} does not exist or is not owned by this seat`);
+    return result;
   }
 
   async submitAnswerHttp(gameId: string, answer: AnswerPayload): Promise<void> {

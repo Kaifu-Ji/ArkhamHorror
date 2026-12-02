@@ -52,7 +52,9 @@ $env:ARKHAM_BACKEND_URL = 'http://localhost:3080'
 npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stats
 ```
 
-每次运行创建两个独立的本地测试账号和一局可观战的《狂热者之夜》战役；账号和牌局都保留在数据库中。该命令默认最多提交 1200 次答案、运行 30 分钟，可用 `--max-steps` 和 `--max-seconds` 降低上限。`--difficulty Hard` 可跑困难难度。若 Compose 容器使用默认名称，`--docker-stats` 同时采样网页和数据库的 CPU、内存。逐步记录和汇总 JSON 默认保存在 git 忽略的 `ai-teammate/data/dual-ai-*`，也可用 `--output-dir` 指定。单次试跑不代表通关率。
+每次运行创建两个独立的本地测试账号和一局可观战的《狂热者之夜》战役；账号和牌局都保留在数据库中。默认上限为 1200 次提交和 30 分钟，可分别用 `--max-steps` 和 `--max-seconds` 调整。`--difficulty Hard` 可跑困难难度。若 Compose 容器使用默认名称，`--docker-stats` 同时采样网页和数据库的 CPU、内存。日志、汇总和续跑状态保存在 Git 忽略的 `ai-teammate/data` 下；`--output-dir` 必须保持在该目录内。不要分享 `checkpoint.json`，其中包含本地测试账号凭据。
+
+原进程确认退出后，可以用 `--resume <运行目录的绝对路径>` 接回同一局；需要保持原 System 2 模型及推理强度。`--max-usd` 默认 US$10；依次运行多场时，传入同一个 `--budget-file <data 直属 JSON 文件的绝对路径>`，账本最多允许启动五局，且不允许同时运行。同一账本以峰值费率预留每次请求的费用，未返回用量的请求保留额度；实际账单以供应商为准。`--min-remaining-usd` 可设置开新局前所需的余额。单次试跑不代表通关率。
 
 AI 投入后不会撤回；若过检率已高且准确可知，又无提高成功率或结算效果，AI 会保留事件或支援牌。攻击与队友交战的敌人时，选项会提示未命中可能误伤队友；无线索的地点也会在调查选项上标明，仍允许为其他明确效果调查。
 
