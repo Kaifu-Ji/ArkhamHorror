@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { AppConfig } from '../config.js';
 import type { TokenUsage } from '../types/ai.js';
 import type { FormattedOption } from '../translator/choiceFormatter.js';
@@ -47,7 +48,11 @@ interface SystemOneApiResponse {
 export class SystemOneClient {
   private cachedEntraToken: { token: string; expiresAt: number } | null = null;
 
-  constructor(private readonly cfg: AppConfig['system1'], private readonly signal?: AbortSignal) {}
+  constructor(
+    private readonly cfg: AppConfig['system1'],
+    private readonly signal?: AbortSignal,
+    private readonly onThrottle?: () => void,
+  ) {}
 
   get isEnabled(): boolean {
     return Boolean(this.cfg.enabled && this.cfg.endpoint && this.cfg.deployment);
@@ -151,9 +156,10 @@ export class SystemOneClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.cfg.timeoutMs);
     const t0 = performance.now();
+    const signal = this.signal ? AbortSignal.any([controller.signal, this.signal]) : controller.signal;
 
     try {
-      const res = await fetch(url, {
+      const request: RequestInit = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -161,8 +167,23 @@ export class SystemOneClient {
           ...authHeaders,
         },
         body: JSON.stringify(body),
-        signal: this.signal ? AbortSignal.any([controller.signal, this.signal]) : controller.signal,
-      });
+        signal,
+      };
+      let res = await fetch(url, request);
+      for (let attempt = 0; res.status === 429; attempt++) {
+        this.onThrottle?.();
+        if (attempt === 2) break;
+        const milliseconds = res.headers.get('retry-after-ms') ?? res.headers.get('x-ms-retry-after-ms');
+        const retryAfter = res.headers.get('retry-after');
+        const delay = milliseconds ? Number(milliseconds)
+          : retryAfter ? (/^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
+          : NaN;
+        const wait = Number.isFinite(delay) ? Math.max(100, delay) : 500 * 2 ** attempt;
+        if (performance.now() - t0 + wait >= this.cfg.timeoutMs) break;
+        await res.body?.cancel();
+        await sleep(wait, undefined, { signal });
+        res = await fetch(url, request);
+      }
 
       const latencyMs = Math.round(performance.now() - t0);
       if (!res.ok) {

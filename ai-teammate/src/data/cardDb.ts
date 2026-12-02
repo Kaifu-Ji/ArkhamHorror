@@ -27,6 +27,7 @@ export interface CardEntry {
   sanity?: number | null;
   shroud?: number | null;
   clues?: number | null;
+  clues_fixed?: boolean;
   doom?: number | null;
   enemy_fight?: number | null;
   enemy_evade?: number | null;

@@ -56,6 +56,8 @@ npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stat
 
 罗兰和黛西按各自预设路线用可用 XP 换牌，升级不调用模型；签名牌和弱点不进入替换表，战役剧情牌仍由引擎保管。
 
+跑测时会连接一席玩家 WebSocket，旁观者可用控制台输出的牌局 ID 打开 `/#/games/<id>/spectate`。逐步记录单独标记 L1 的 HTTP 429（包括重试成功的请求），并记录 L2 返回的缓存输入 token。
+
 ## 停止与保留数据
 
 ```powershell

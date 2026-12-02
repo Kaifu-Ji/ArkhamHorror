@@ -1108,10 +1108,11 @@ function classifyQuestionCategory(
   if (options.some((o) => o.kind === 'assign_damage_horror')) return 'damage_horror';
   if (options.some((o) => o.kind === 'start_test' || o.kind === 'commit')) return 'skill_commit';
   if (options.some((o) => o.kind === 'end_turn')) return 'action_turn';
-  if (
+  if (game.phase === 'UpkeepPhase' && options.some((o) => /^Discard \/ Mulligan /i.test(o.labelEn))) return 'general';
+  if (game.inSetup && (
     /mulligan|opening hand|replace.*cards|discard.*hand/i.test(promptEn) ||
     options.some((o) => /mulligan/i.test(o.labelEn))
-  ) {
+  )) {
     return 'mulligan';
   }
   if (game.phase === 'MythosPhase' || game.activeCard) return 'encounter_choice';

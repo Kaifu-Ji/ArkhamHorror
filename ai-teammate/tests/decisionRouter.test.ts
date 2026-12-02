@@ -143,6 +143,7 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     let s2Calls = 0;
     let l1Prompt = '';
     let l2Prompt = '';
+    let l2SystemPrompt = '';
     const mockS1 = {
       isEnabled: true,
       deploymentName: 'arkham-decision-1-1',
@@ -159,6 +160,7 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
       complete: async (messages): Promise<System2Response> => {
         s2Calls++;
         l2Prompt = messages.find((message) => message.role === 'user')?.content ?? '';
+        l2SystemPrompt = messages.find((message) => message.role === 'system')?.content ?? '';
         return {
           text: JSON.stringify({
             choice_index: 1,
@@ -194,6 +196,7 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     assert.equal(s2Calls, 1);
     assert.match(r2.escalationReason ?? '', /l1_low_confidence/);
     assert.match(l2Prompt, /Contextual Coach Advice.*\n- Roland Banks has 2 sanity left/);
+    const staticPrefix = l2SystemPrompt;
     assert.deepEqual(r2.answerPayload, {
       tag: 'Answer',
       contents: { choice: 1, playerId: 'p2', questionVersion: 10 },
@@ -206,9 +209,13 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     assert.equal(stats.byTier.L2, 1);
     assert.equal(stats.escalations, 1);
 
-    await router.decide('g1', 12, state, makeChoiceQuestion(), true);
+    await router.decide('g1', 12, {
+      ...state, detectedKeywords: [{ id: 'hunter', name: 'Hunter', patterns: [], ruleEn: 'Hunter moves in the enemy phase.' }],
+    }, makeChoiceQuestion(), true);
     assert.equal(l1Prompt, state.compactStateForL1, 'unrelated window omits coach advice');
     assert.doesNotMatch(l2Prompt, /Contextual Coach Advice/);
+    assert.equal(l2SystemPrompt, staticPrefix);
+    assert.match(l2Prompt, /Hunter moves in the enemy phase/);
 
     cfg.coachRulesEnabled = false;
     await router.decide('g1', 13, state, q, true);
@@ -221,6 +228,15 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     assert.equal(routine.tier, 'L1', 'low vitals do not bypass L1 for all routine prompts');
     const highStakes = await router.decide('g1', 15, crisis, q, true);
     assert.match(highStakes.escalationReason ?? '', /^crisis_state/);
+
+    nextS1 = { ...nextS1, confidence: 0.65 };
+    const manyOptions = makeChoiceQuestion({
+      options: Array.from({ length: 22 }, (_, answerIndex) => ({
+        ...q.options[1], answerIndex,
+      })),
+    });
+    assert.equal((await router.decide('g1', 16, state, manyOptions, true)).tier, 'L1');
+    assert.match((await router.decide('g1', 17, state, q, true)).escalationReason ?? '', /<0\.72/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

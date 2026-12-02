@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import WebSocket from 'ws';
 import { loadConfig } from './config.js';
 import { ArkhamApiClient } from './connector/arkhamApi.js';
 import { CardDb, normalizeCardCode } from './data/cardDb.js';
@@ -168,6 +169,7 @@ async function main() {
   });
   const calls: ModelCall[] = [];
   const decisions: Decision[] = [];
+  let spectatorSocket: WebSocket | undefined;
   let gameId: string | undefined;
   let scenario = campaignScenarios[0];
   const scenarios: Record<string, ReturnType<typeof snapshot>> = {};
@@ -203,7 +205,7 @@ async function main() {
 
   const seats = ['roland-guardian', 'daisy-seeker'].map((presetId, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
-    const system1 = new SystemOneClient(cfg.system1, deadline);
+    const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
     const system2 = createSystem2Client(cfg.system2, deadline);
     if (!system1.isEnabled || !system2.isConfigured) throw new Error('Both live model deployments must be configured');
     const memory = new TacticalMemoryStore(path.join(dir, `seat-${n + 1}`));
@@ -258,6 +260,15 @@ async function main() {
     console.log(`[dual-ai] Game ${gameId} | ${dir}`);
     log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn) });
     await seats[1].api.joinGame(gameId);
+    const wsUrl = new URL(`/api/v1/arkham/games/${gameId}`, base);
+    wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = seats[0].api.getToken();
+    if (token) {
+      wsUrl.searchParams.set('token', token);
+      spectatorSocket = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
+      spectatorSocket.on('open', () => log('spectate', { status: 'connected' }));
+      spectatorSocket.on('error', () => console.warn('[dual-ai] Player WebSocket unavailable; HTTP play will continue'));
+    }
     for (const seat of seats) seat.playerId = (await seat.api.fetchGame(gameId)).playerId;
     if (!seats[0].playerId || !seats[1].playerId || seats[0].playerId === seats[1].playerId) {
       throw new Error('Backend did not assign two different player IDs');
@@ -394,6 +405,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     clearInterval(sampler);
+    spectatorSocket?.terminate();
     await sampling;
     elapsed[scenario] = performance.now() - scenarioStarted;
     const scopes = [null, ...new Set([...Object.keys(scenarios), ...decisions.map((d) => d.scenario), ...calls.map((d) => d.scenario)])];

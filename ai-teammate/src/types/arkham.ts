@@ -162,6 +162,7 @@ export interface RawAgenda {
 
 export interface RawAct {
   id: string;
+  advanceCost?: { tag: string; contents?: unknown } | null;
   tokens?: TokenMap;
   sequence?: [number, string] | { number?: number; side?: string } | { tag: 'Sequence'; contents: [number, string] };
 }

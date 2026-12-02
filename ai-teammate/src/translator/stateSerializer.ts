@@ -321,14 +321,51 @@ export function serializeGameState(
     }
   }
 
+  const actObjectives: string[] = [];
+  const roster = Object.values(game.investigators);
+  const playerCount = game.playerCount ?? (game.playerOrder?.length || roster.length);
+  const spenders = roster.filter((i) => !i.defeated && !i.resigned && !i.eliminated && !i.cannotSpendClues?.length);
   for (const act of Object.values(game.acts ?? {})) {
     trackCard(act.id);
     const actName = db.getCardNameEn(act.id, act.id);
+    const actCard = db.getCardEn(act.id);
     const actClues = tokenCount(act.tokens, 'Clue');
     const actText = db.getCardTextEn(act.id, false);
     corpusParts.push(actText);
+    const side = Array.isArray(act.sequence) ? act.sequence[1] : act.sequence && ('contents' in act.sequence ? act.sequence.contents[1] : act.sequence.side);
+    let clueObjective = '';
+    if (side !== 'B') {
+      const cost = act.advanceCost;
+      const costParts = Array.isArray(cost?.contents) ? cost.contents : [cost?.contents];
+      const value = costParts[0];
+      let required = !cost && typeof actCard?.clues === 'number' && actCard.clues > 0
+        ? actCard.clues * (actCard.clues_fixed ? 1 : playerCount) : undefined;
+      if (cost && ['ClueCost', 'GroupClueCost', 'SameLocationGroupClueCost'].includes(cost.tag) &&
+          value && typeof value === 'object' && 'tag' in value && 'contents' in value) {
+        const n = value.contents;
+        if (typeof n === 'number' && value.tag === 'Static') required = n;
+        if (typeof n === 'number' && value.tag === 'PerPlayer') required = n * playerCount;
+        if (Array.isArray(n) && value.tag === 'StaticWithPerPlayer') required = n[0] + n[1] * playerCount;
+        if (Array.isArray(n) && value.tag === 'ByPlayerCount') required = n[playerCount - 1];
+      }
+      if (typeof required === 'number' && Number.isFinite(required) && playerCount > 0) {
+        const matcher = costParts[1];
+        const title = normalizeCardCode(act.id) === '01109' ? 'Hallway'
+          : matcher && typeof matcher === 'object' && 'tag' in matcher && matcher.tag === 'LocationWithTitle' &&
+            'contents' in matcher && typeof matcher.contents === 'string' ? matcher.contents : null;
+        const eligible = title ? spenders.filter((i) => {
+          const locId = investigatorLocationId(i);
+          const loc = locId ? game.locations[locId] : undefined;
+          return loc && db.getCardNameEn(loc.cardCode, loc.label) === title;
+        }) : spenders;
+        const spendable = eligible.reduce((sum, i) => sum + tokenCount(i.tokens, 'Clue'), 0);
+        const deficit = Math.max(0, required - spendable);
+        clueObjective = `team spendable clues ${spendable} / required ${required} (need ${deficit} more)${title ? ` at ${title}` : ''}${deficit > 0 ? ' — NOT sufficient to advance yet' : '; check timing and other restrictions'}`;
+        actObjectives.push(`Act: ${actName} — ${clueObjective}`);
+      }
+    }
     lines.push(
-      `Act: ${actName}${actClues > 0 ? ` (clues on act: ${actClues})` : ''}${actText ? ` — ${actText}` : ''}`,
+      `Act: ${actName}${actClues > 0 ? ` (clues on act: ${actClues})` : ''}${clueObjective ? ` — ${clueObjective}` : ''}${actText ? ` — ${actText}` : ''}`,
     );
   }
 
@@ -624,6 +661,7 @@ export function serializeGameState(
   const partnerLocId = investigatorLocationId(partnerInv);
   const compactParts = [
     `Scenario: ${scenarioNameEn} | Phase: ${phaseEn} | Doom: ${game.totalDoom ?? 0} | TotalClues: ${game.totalClues ?? 0}`,
+    ...actObjectives,
     aiInv
       ? `AI (${aiNameEn}): Loc=${aiLocObj ? formatLocationNameEn(aiLocObj, db) : '?'}(Shroud=${aiLocObj?.modifiedShroud ?? '?'},Clues=${tokenCount(aiLocObj?.tokens, 'Clue')}) Actions=${aiInv.remainingActions ?? 0} HP=${aiInv.health - tokenCount(aiInv.tokens, 'Damage')}/${aiInv.health} Sanity=${aiInv.sanity - tokenCount(aiInv.tokens, 'Horror')}/${aiInv.sanity} Res=${tokenCount(aiInv.tokens, 'Resource')} Clues=${tokenCount(aiInv.tokens, 'Clue')} Skills(W/I/C/A)=${aiInv.modifiedWillpower ?? aiInv.willpower}/${aiInv.modifiedIntellect ?? aiInv.intellect}/${aiInv.modifiedCombat ?? aiInv.combat}/${aiInv.modifiedAgility ?? aiInv.agility} Engaged=${(aiInv.engagedEnemies ?? []).map((id) => (game.enemies[id] ? db.getCardNameEn(game.enemies[id].cardCode) : id)).join(',') || 'None'}`
       : 'AI: Choosing deck',

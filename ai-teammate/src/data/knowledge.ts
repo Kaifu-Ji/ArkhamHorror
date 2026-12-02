@@ -1,5 +1,5 @@
 // 3-Layer Arkham Horror LCG Knowledge System (en_state_zh_chat)
-// Layer 1: Permanent Veteran Tactical Guide in concise English (~1,600 chars)
+// Layer 1: Permanent Veteran Tactical Guide (stable prefix for provider prompt caching)
 // Layer 2: On-Demand English Keyword Glossary (injected only when keywords appear in active state)
 // Layer 3: Live English card/scenario/agenda/act/chaos-token text + EN->ZH glossary from StateSerializer
 
@@ -22,7 +22,19 @@ export const PERMANENT_TACTICAL_GUIDE_EN = `## Arkham Horror LCG Veteran Co-op G
    - At <= 2 remaining Health or Sanity, switch to survival priority (Dodge, Ward of Protection, healing, evade).
 6. Doom Clock & Victory Points:
    - Count TOTAL Doom across the Agenda, enemies, assets, and treacheries before the Mythos phase; advance the Act or brace for Agenda flip in time.
-   - Claim Victory X enemies and clear clues on Victory X locations when safe to earn campaign XP.`;
+   - Claim Victory X enemies and clear clues on Victory X locations when safe to earn campaign XP.
+7. Objective Accounting:
+   - The engine's current Act and Agenda are authoritative. Clues printed on locations or stored on an Act are not automatically investigators' spendable clues. Count only investigators who are eligible to contribute. Check whether the threshold is fixed or per player, and whether payment requires a location, phase, or reaction window.
+   - A positive clue deficit is an instruction to find those clues, not to wait for the advancement window. Compare the legal move and investigate options against shroud, remaining actions, and the next doom threshold. If the team has enough clues but they are in different places, coordinate travel before ending the round.
+   - A past plan or partner callout can be wrong or stale. When it conflicts with the numeric board state or a legal option, correct it briefly. Do not spend the last action on draw or resources when a required move, clue, or engagement remains reachable now.
+8. Reading an Engine Prompt:
+   - A fight action may open a second prompt to select its target. Choose an enemy the first action can affect; do not treat the second prompt as another attack. Paying a cost is not the same as finishing a test. Keep track of committed cards, exhausted assets, limited ammo, and remaining actions after each prompt.
+   - A window to commit skills is an opportunity, not a requirement. Read test difficulty, skill value, relevant icons, and the token odds; use enough commits to secure valuable tests, keep others for the next important test, and do not spend a card that cannot improve the tested skill.
+   - A choice to allocate damage or horror is not a reason to voluntarily take extra damage. Preserve the investigator and essential tools while assigning only legal amounts. Do not let a teammate take lethal damage if legal soak or a protective reaction can prevent it.
+9. Keep the Campaign Moving:
+   - Different scenarios reward different progress. Early clues, cultist objectives, and ritual tests are not interchangeable. Read the actual engine prompt rather than assuming that a remembered scenario rule matches the available options or current variant.
+   - If the team cannot beat the clock, compare safe resignation, alternate resolutions, and the cost of abandoning the immediate objective. Leave enough actions to reach a legal exit; never present resignation as a win.
+   - A short team message should communicate a concrete request, changed objective, or completed handoff. State who acts, what target needs attention, or the number of clues still missing. Do not repeat a plan just to fill the chat.`;
 
 export interface KeywordRule {
   id: string;

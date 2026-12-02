@@ -179,7 +179,8 @@ export class DecisionRouter {
         return outcome;
       }
 
-      const escalationReason = this.checkSystem1Escalation(s1);
+      const routine = !state.isCrisis && ['general', 'fast_window', 'reaction_window'].includes(question.category);
+      const escalationReason = this.checkSystem1Escalation(s1, routine);
       if (!escalationReason) {
         const chosen =
           question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex) ?? question.options[0];
@@ -221,7 +222,6 @@ export class DecisionRouter {
     question: FormattedChoiceQuestion,
   ): string | null {
     if (!this.system1.isEnabled) return 'system1_disabled';
-    if (question.options.length > 10) return `too_many_options(${question.options.length})`;
     if (question.category === 'mulligan') return 'opening_mulligan_planning';
     if (question.category === 'story_read' && question.options.length > 1) return 'scenario_branch_decision';
     if (question.category === 'encounter_choice') return 'encounter_treachery_choice';
@@ -245,9 +245,11 @@ export class DecisionRouter {
     return null;
   }
 
-  private checkSystem1Escalation(s1: SystemOneResult): string | null {
-    if (s1.confidence < this.config.system1.confidenceThreshold) {
-      return `l1_low_confidence(${s1.confidence.toFixed(2)}<${this.config.system1.confidenceThreshold})`;
+  private checkSystem1Escalation(s1: SystemOneResult, routine: boolean): string | null {
+    const configured = this.config.system1.confidenceThreshold;
+    const threshold = routine && s1.riskScore < 1.5 ? Math.min(configured, 0.62) : configured;
+    if (s1.confidence < threshold) {
+      return `l1_low_confidence(${s1.confidence.toFixed(2)}<${threshold})`;
     }
     if (s1.escalateProbability >= this.config.system1.escalateNoulThreshold) {
       return `l1_noul_escalate(${s1.escalateProbability.toFixed(2)}>=${this.config.system1.escalateNoulThreshold})`;
@@ -295,7 +297,6 @@ export class DecisionRouter {
 
     const systemPrompt = [
       PERMANENT_TACTICAL_GUIDE_EN,
-      keywordSection,
       `## Output Rules (en_state_zh_chat)
 - Reason carefully in English about Arkham Horror LCG rules, chaos bag math, Attack of Opportunity, action economy, and partner agreements.
 - Output STRICT valid JSON only:
@@ -311,6 +312,7 @@ export class DecisionRouter {
 
     const userPrompt = [
       state.summaryEn,
+      keywordSection,
       this.choiceCoachAdvice(state, question),
       memorySection ? `## Tactical Memory\n${memorySection}` : '',
       question.sourceCardEn ? `## Question Source Card\n${question.sourceCardEn}` : '',
@@ -496,7 +498,6 @@ export class DecisionRouter {
 
     const systemPrompt = [
       PERMANENT_TACTICAL_GUIDE_EN,
-      keywordSection,
       `## Role & Output Rules (en_state_zh_chat)
 You are the human player's cooperative AI teammate in Arkham Horror: The Card Game.
 - Respond like a skilled, friendly, tactical Chinese Arkham LCG partner.
@@ -515,6 +516,7 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
 
     const userPrompt = [
       state ? state.summaryEn : '## Game State\nGame is currently in lobby / setup phase.',
+      keywordSection,
       memorySection ? `## Existing Tactical Memory\n${memorySection}` : '',
       `## Human Partner's Message (Chinese)\n${userMessage}`,
     ]

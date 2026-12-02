@@ -58,6 +58,17 @@ const baseGame: RawGame = {
   question: {},
 };
 
+test('upkeep hand-size discards are routine, not opening mulligans', () => {
+  const raw: RawQuestion = {
+    tag: 'ChooseOne',
+    choices: [
+      { tag: 'TargetLabel', target: { tag: 'CardIdTarget', contents: 'card-machete' }, messages: [{ tag: 'DiscardCard' }] },
+    ],
+  };
+  assert.equal(formatQuestion(raw, { ...baseGame, inSetup: true }, 'p2', db).category, 'mulligan');
+  assert.equal(formatQuestion(raw, { ...baseGame, phase: 'UpkeepPhase' }, 'p2', db).category, 'general');
+});
+
 test('ChoiceFormatter preserves original answerIndex across InvalidLabel/Info and unwraps QuestionLabel', () => {
   const q: RawQuestion = {
     tag: 'QuestionLabel',

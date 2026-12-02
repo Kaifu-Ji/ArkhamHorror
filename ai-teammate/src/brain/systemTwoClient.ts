@@ -321,6 +321,7 @@ async function callOpenAiStyleEndpoint(params: {
         prompt_tokens?: number;
         completion_tokens?: number;
         prompt_tokens_details?: { cached_tokens?: number };
+        input_tokens_details?: { cached_tokens?: number };
       };
     };
     const text = data.choices?.[0]?.message?.content?.trim() ?? '';
@@ -331,7 +332,7 @@ async function callOpenAiStyleEndpoint(params: {
         ? {
             inputTokens: data.usage.prompt_tokens ?? 0,
             outputTokens: data.usage.completion_tokens ?? 0,
-            cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens,
+            cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.input_tokens_details?.cached_tokens,
           }
         : null,
       model: data.model || params.fallbackModel,

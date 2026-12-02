@@ -232,6 +232,28 @@ function buildSampleGame(): RawGame {
   };
 }
 
+test('active Acts serialize fixed and per-player clue costs and the explicit deficit', () => {
+  const game = buildSampleGame();
+  game.playerCount = 2;
+  for (const inv of Object.values(game.investigators)) inv.tokens = { Clue: 2 };
+  const db = CardDb.fromInMemory([
+    { code: '01108', name: 'Trapped', clues: 2 },
+    { code: '01109', name: 'The Barrier', clues: 3 },
+    { code: '02122', name: 'Fixed Cost', clues: 2, clues_fixed: true },
+    { code: '01112', name: 'Hallway' },
+  ]);
+  game.locations['loc-study'].cardCode = '01112';
+  for (const [code, expected] of [['01108', '4 / required 4 (need 0 more)'], ['01109', '4 / required 6 (need 2 more)'], ['02122', '4 / required 2 (need 0 more)']]) {
+    game.acts = { [code]: { id: code, sequence: [1, 'A'] } };
+    const state = serializeGameState(game, 'ai-player', db);
+    assert.ok(state.summaryEn.includes(`team spendable clues ${expected}`), state.summaryEn.split('\n').find((l) => l.startsWith('Act:')));
+    assert.ok(state.compactStateForL1.includes(`team spendable clues ${expected}`));
+    if (code === '01109') assert.match(state.summaryEn, /NOT sufficient to advance yet/);
+  }
+  game.acts = { '02122': { id: '02122', advanceCost: { tag: 'GroupClueCost', contents: [{ tag: 'Static', contents: 5 }, { tag: 'Anywhere' }] } } };
+  assert.match(serializeGameState(game, 'ai-player', db).summaryEn, /team spendable clues 4 \/ required 5 \(need 1 more\)/);
+});
+
 test('coach prepares for the Ghoul Priest only on the active front of Gathering Act 2', () => {
   const game = buildSampleGame();
   game.skillTest = null;
