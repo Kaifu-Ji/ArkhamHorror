@@ -1,7 +1,6 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-
-const retryWait = new Int32Array(new SharedArrayBuffer(4));
+import { replaceFile } from './data/replaceFile.js';
 
 export function claimRunner(resource: string) {
   const dir = `${resource}.owners`;
@@ -36,17 +35,7 @@ export function writeCheckpoint(file: string, value: unknown) {
   } finally {
     closeSync(fd);
   }
-  for (let attempt = 0; ; attempt++) {
-    try {
-      renameSync(tmp, file);
-      return;
-    } catch (error) {
-      if (process.platform !== 'win32' || attempt >= 7 || !(error instanceof Error) ||
-          !('code' in error) || !['EPERM', 'EACCES', 'EBUSY'].some((code) => error.code === code)) throw error;
-      // Windows file sharing can briefly block replacement when a reader opens the ledger.
-      Atomics.wait(retryWait, 0, 0, 25 * (attempt + 1));
-    }
-  }
+  replaceFile(tmp, file);
 }
 
 export function readEvents<T>(file: string): T[] {

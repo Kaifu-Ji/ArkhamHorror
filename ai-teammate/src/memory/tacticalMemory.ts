@@ -71,7 +71,7 @@ export class TacticalMemoryStore {
     const fp = this.filePath(memory.gameId);
     const tmp = `${fp}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(memory, null, 2), 'utf8');
-    fs.renameSync(tmp, fp);
+    replaceFile(tmp, fp);
   }
 
   updateIdentity(
@@ -282,3 +282,4 @@ export class TacticalMemoryStore {
     return parts.join('\n');
   }
 }
+import { replaceFile } from '../data/replaceFile.js';
