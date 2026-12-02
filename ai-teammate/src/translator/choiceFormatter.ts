@@ -12,7 +12,7 @@ import type {
 } from '../types/arkham.js';
 import { CardDb, cleanCardText, normalizeCardCode, type CardEntry } from '../data/cardDb.js';
 import { tokenCount } from './tokens.js';
-import { attackRisk, baseActionOdds, investigatorLocationId, testOdds, unwrapCardContents } from './tacticalSignals.js';
+import { attackRisk, baseActionOdds, investigatorLocationId, isEngaged, isInPlay, testOdds, unwrapCardContents } from './tacticalSignals.js';
 
 export type QuestionCategory =
   | 'deck'
@@ -56,6 +56,7 @@ export interface FormattedOption {
   opportunityAttack?: boolean;
   lethalOpportunityAttack?: boolean;
   earlyResign?: boolean;
+  noBenefitCommit?: boolean;
 }
 
 export interface FormattedChoiceQuestion {
@@ -443,7 +444,19 @@ const skillIcons = [
   ['SkillAgility', 'skill_agility', 'Agility', '敏捷'],
 ] as const;
 
-function commitProjection(test: RawGame['skillTest'], card: CardEntry) {
+function hasMarginPayoff(game: RawGame, db: CardDb) {
+  const test = game.skillTest;
+  const tester = test?.investigator ? game.investigators[test.investigator] : undefined;
+  const cards = [
+    tester?.cardCode,
+    ...Object.values(game.assets).filter((asset) => !asset.flipped).map((asset) => asset.cardCode),
+    ...Object.values(test?.committedCards ?? {}).flat().map((card) => unwrapCardContents(card).cardCode),
+  ];
+  return cards.some((code) => /\b(?:succeeds?|successful|fails?)\b[^.!?]{0,80}\bby\s+(?:(?:at least|exactly)\s+)?\d/i.test(db.getCardTextEn(code)));
+}
+
+function commitProjection(game: RawGame, card: CardEntry, db: CardDb) {
+  const test = game.skillTest;
   if (!test) return;
   const testedSkill = test.type?.tag === 'SkillSkillTest' ? test.type.contents : undefined;
   const skill = skillIcons.find(([tag]) => tag === testedSkill);
@@ -457,9 +470,17 @@ function commitProjection(test: RawGame['skillTest'], card: CardEntry) {
     : (skill ? card[skill[1]] ?? 0 : 0) + (card.skill_wild ?? 0);
   const signed = bonus < 0 ? `${bonus}` : `+${bonus}`;
   const odds = test.valueBreakdown && testOdds(test.valueBreakdown, bonus);
+  const before = test.valueBreakdown && testOdds(test.valueBreakdown);
+  const rules = card.real_text ?? card.text;
+  const noBenefitCommit = Boolean(
+    (card.type_code === 'event' || card.type_code === 'asset') && rules && !/\bcommit(?:s|ted|ting)?\b/i.test(rules) &&
+    odds && before && before.lower >= 0.88 && before.lower === before.upper && odds.lower === before.lower && odds.upper === before.upper &&
+    !hasMarginPayoff(game, db),
+  );
   return {
     en: ` [${signed} ${skill?.[2] ?? 'skill'} from printed icons${odds ? ` -> ${odds.label} pass` : ''}]`,
     zh: ` [印刷图标${skill?.[3] ?? '技能'}${signed}${odds ? ` → ${odds.label} 过检` : ''}]`,
+    noBenefitCommit,
   };
 }
 
@@ -468,7 +489,7 @@ function describeTarget(
   game: RawGame,
   db: CardDb,
   rawMessages?: unknown[],
-): { labelEn: string; labelZh: string; detailEn?: string; kind: FormattedOption['kind'] } {
+): Pick<FormattedOption, 'labelEn' | 'labelZh' | 'detailEn' | 'kind' | 'noBenefitCommit'> {
   if (!target) return { labelEn: 'Select target', labelZh: '选择目标', kind: 'other' };
 
   const msgTags: string[] = [];
@@ -552,11 +573,12 @@ function describeTarget(
         const costZh = playCost != null ? `${playCost}费` : '';
         const metaEn = [costEn, iconsEn].filter(Boolean).join(', ');
         const metaZh = [costZh, iconsZh].filter(Boolean).join('/');
-        const projection = kind === 'commit' && card ? commitProjection(game.skillTest, card) : undefined;
+        const projection = kind === 'commit' && card ? commitProjection(game, card, db) : undefined;
         return {
           labelEn: `${prefixEn}${nameEn}${metaEn ? ` [${metaEn}]` : ''}${sufEn}${projection?.en ?? ''}`,
           labelZh: `${prefixZh}${nameZh}${metaZh ? `[${metaZh}]` : ''}${sufZh}${projection?.zh ?? ''}`,
           detailEn: db.getCardTextEn(code) || undefined,
+          noBenefitCommit: projection?.noBenefitCommit,
           kind,
         };
       }
@@ -569,11 +591,12 @@ function describeTarget(
     case 'CardCodeTarget': {
       const code = String(t.contents ?? '');
       const card = db.getCardEn(code);
-      const projection = kind === 'commit' && card ? commitProjection(game.skillTest, card) : undefined;
+      const projection = kind === 'commit' && card ? commitProjection(game, card, db) : undefined;
       return {
         labelEn: `${prefixEn}${db.getCardNameEn(code)}${sufEn}${projection?.en ?? ''}`,
         labelZh: `${prefixZh}${db.getCardNameZh(code)}${sufZh}${projection?.zh ?? ''}`,
         detailEn: db.getCardTextEn(code) || undefined,
+        noBenefitCommit: projection?.noBenefitCommit,
         kind,
       };
     }
@@ -758,12 +781,20 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
     add('EARLY RESIGN: ends your contribution before Act completion and may lose the scenario or campaign; prefer progress unless defeat is unavoidable or the clock is effectively out',
       '提前撤退：在场景目标完成前退出，可能导致剧本或战役败北；除非无法避免败退或时间已耗尽，否则优先推进');
   }
-  const fight = /^FightLabel/.test(msg.tag);
+  const fight = /^FightLabel/.test(msg.tag) || /^Fight\b/.test(option.labelEn);
   const evade = /^EvadeLabel/.test(msg.tag);
   const locId = msg.target?.tag === 'LocationTarget' && typeof msg.target.contents === 'string'
     ? msg.target.contents : investigatorLocationId(inv);
   const location = locId ? game.locations[locId] : undefined;
-  const enemy = msg.enemyId ? game.enemies[msg.enemyId] : undefined;
+  const enemyId = msg.enemyId ?? (msg.target?.tag === 'EnemyTarget' && typeof msg.target.contents === 'string' ? msg.target.contents : undefined);
+  const enemy = enemyId ? game.enemies[enemyId] : undefined;
+  if (fight && enemy) {
+    const teammates = Object.values(game.investigators).filter((other) => other.id !== inv.id && isInPlay(other) && isEngaged(enemy, other));
+    if (teammates.length) add(
+      `FRIENDLY FIRE ON MISS: this attack can damage ${teammates.map((other) => db.getCardNameEn(other.cardCode)).join(', ')}; engage first if safe`,
+      `未命中可能误伤 ${teammates.map((other) => db.getCardNameZh(other.cardCode)).join('、')}；安全时先接战`,
+    );
+  }
   const investigate = action === 'investigate' || actions.includes('investigate');
   const skill = msg.skillType?.toLowerCase();
   const value = skill?.endsWith('willpower') ? inv.modifiedWillpower ?? inv.willpower
@@ -1117,6 +1148,7 @@ function formatMessageOption(
         labelEn: desc.labelEn,
         labelZh: desc.labelZh,
         detailEn: desc.detailEn,
+        noBenefitCommit: desc.noBenefitCommit,
         kind: desc.kind,
         rawTag: msg.tag,
       };

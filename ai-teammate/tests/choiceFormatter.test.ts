@@ -114,6 +114,57 @@ test('a skill window with an unrecognized action is not skipped by L0', () => {
   assert.equal(evaluateL0Rule(q), null);
 });
 
+test('a ceiling-odds commit is removable only when it has no printed or success-margin benefit', () => {
+  const cards = CardDb.fromInMemory([
+    { code: '03022', name: 'Scene of the Crime', type_code: 'event', skill_combat: 1, text: 'Discover 1 clue.' },
+    { code: '01025', name: 'Vicious Blow', type_code: 'skill', skill_combat: 1, text: 'If this test succeeds, deal +1 damage.' },
+    { code: '01001', name: 'Tester' },
+    { code: '02002', name: 'Other tester', text: 'After you succeed at an investigation by 2 or more, discover 1 clue.' },
+  ]);
+  const choose = (cardCode: string) => ({
+    tag: 'TargetLabel', target: { tag: 'CardCodeTarget', contents: cardCode },
+    messages: [{ tag: 'SkillTestMessage', contents: { tag: 'SkillTestCommitCard_' } }],
+  });
+  const question: RawQuestion = { tag: 'ChooseOne', choices: [choose('03022'), choose('01025'), { tag: 'StartSkillTestButton' }] };
+  const game: RawGame = { ...baseGame, skillTest: {
+    investigator: '01001', type: { tag: 'SkillSkillTest', contents: 'SkillCombat' },
+    valueBreakdown: {
+      skillValue: 9, difficulty: 4, failTies: false,
+      tokens: [
+        { face: 'MinusFive', count: 15, value: -5, autoFail: false, autoSuccess: false, revealsAnother: false },
+        { face: 'AutoFail', count: 1, value: null, autoFail: true, autoSuccess: false, revealsAnother: false },
+      ],
+    },
+  } };
+  const normal = formatQuestion(question, game, 'p2', cards);
+  assert.equal(normal.kind, 'choice');
+  assert.match(normal.options[0].labelEn, /Scene of the Crime.*94% pass/);
+  assert.equal(normal.options[0].noBenefitCommit, true);
+  assert.equal(normal.options[1].noBenefitCommit, false);
+
+  const marginTester = { ...game, investigators: { '01001': { ...game.investigators['01001'], cardCode: '02002' } } };
+  const marginSensitive = formatQuestion(question, marginTester, 'p2', cards);
+  assert.equal(marginSensitive.kind, 'choice');
+  assert.equal(marginSensitive.options[0].noBenefitCommit, false);
+});
+
+test('fight targets warn about missing against an enemy engaged with a teammate, not an evade', () => {
+  const ally = { ...baseGame.investigators['01001'], id: 'ally', playerId: 'p1', engagedEnemies: ['e1'] };
+  const game = { ...baseGame, investigators: { ...baseGame.investigators, ally } };
+  const question = formatQuestion({
+    tag: 'ChooseOne',
+    choices: [
+      { tag: 'FightLabel', enemyId: 'e1' },
+      { tag: 'EvadeLabel', enemyId: 'e1' },
+      { tag: 'TargetLabel', target: { tag: 'EnemyTarget', contents: 'e1' }, messages: [{ tag: 'FightMessage', contents: { tag: 'AttackTarget_' } }] },
+    ],
+  }, game, 'p2', db);
+  assert.equal(question.kind, 'choice');
+  assert.match(question.options[0].labelEn, /FRIENDLY FIRE ON MISS.*Roland Banks/);
+  assert.doesNotMatch(question.options[1].labelEn, /FRIENDLY FIRE/);
+  assert.match(question.options[2].labelEn, /FRIENDLY FIRE ON MISS/);
+});
+
 test('wrapped fight and evade target messages retain their action labels', () => {
   const q = formatQuestion({
     tag: 'ChooseOne',

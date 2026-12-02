@@ -158,6 +158,13 @@ Give the whole team one concise round assessment. Agenda text describes rules an
     if (question.kind === 'unsupported' || question.kind === 'deck') {
       throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
     }
+    if (question.kind === 'choice' && question.category === 'skill_commit') {
+      const canStart = question.options.some((option) => option.kind === 'start_test');
+      const forward = question.options.filter((option) =>
+        option.kind !== 'uncommit' && !(canStart && option.noBenefitCommit));
+      if (!forward.length) throw new Error('No forward choice in skill commit window');
+      question = { ...question, options: forward };
+    }
     await this.ensureRoundPriority(gameId, state);
 
     // Tier 0: Deterministic rules (0ms)

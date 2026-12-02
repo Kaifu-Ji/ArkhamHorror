@@ -167,6 +167,49 @@ test('empty or invalid L2 replies avoid the first hazardous action and follow a 
   }
 });
 
+test('skill windows hide uncommit and no-gain event choices from both tiers, but preserve skill rewards', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    cfg.system1.confidenceThreshold = 0.72;
+    const mem = new TacticalMemoryStore(dir);
+    mem.setDeckPlaybook('g1', 'Keep clue events');
+    let l1Choices: number[] = [];
+    let l2Prompt = '';
+    const router = new DecisionRouter(cfg, {
+      isEnabled: true, deploymentName: 'decision',
+      evaluateChoice: async (params): Promise<SystemOneResult> => {
+        l1Choices = params.options.map((o) => o.answerIndex);
+        return { chosenAnswerIndex: 6, chosenOptionKey: 'opt_0', confidence: 0.1, riskScore: 0.5,
+          topProbability: 0.1, probabilities: {}, escalateProbability: 0, usage: null, model: 'decision', latencyMs: 1 };
+      },
+    }, {
+      isConfigured: true, provider: 'azure-foundry', modelName: 'terra',
+      complete: async (messages) => {
+        l2Prompt = messages.find((m) => m.role === 'user')?.content ?? '';
+        return { text: '{"choice_index":6}', latencyMs: 1, usage: null, model: 'terra', provider: 'azure-foundry' };
+      },
+    }, mem, new DecisionLogger(dir));
+    const q = makeChoiceQuestion({ category: 'skill_commit', options: [
+      { answerIndex: 2, labelEn: 'Commit Scene of the Crime', labelZh: '犯罪现场', rawTag: 'TargetLabel', kind: 'commit', noBenefitCommit: true },
+      { answerIndex: 4, labelEn: 'Uncommit Overpower', labelZh: '压制', rawTag: 'TargetLabel', kind: 'uncommit' },
+      { answerIndex: 6, labelEn: 'Commit Vicious Blow', labelZh: '致命打击', rawTag: 'TargetLabel', kind: 'commit' },
+      { answerIndex: 8, labelEn: 'Start test', labelZh: '开始检定', rawTag: 'StartSkillTestButton', kind: 'start_test' },
+    ] });
+    const state = mockState({ skillTestWinRate: 0.9375, isSkillTestActive: true });
+    const choice = await router.decide('g1', 1, state, q, true);
+    assert.deepEqual(l1Choices, [6, 8]);
+    assert.doesNotMatch(l2Prompt, /Uncommit Overpower|Commit Scene of the Crime/);
+    assert.match(l2Prompt, /\[6\] Commit Vicious Blow/);
+    assert.equal(choice.selectedLabelZh, '致命打击');
+    const noGain = await router.decide('g1', 2, state, { ...q, options: q.options.filter((o) => o.answerIndex !== 6) }, true);
+    assert.equal(noGain.tier, 'L0');
+    assert.equal(noGain.selectedLabelZh, '开始检定');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows without calling L1/L2', async () => {
   const dir = makeTempDir();
   try {
