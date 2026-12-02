@@ -5,12 +5,14 @@ import type {
   RawAmountTarget,
   RawCampaignStep,
   RawGame,
+  RawInvestigator,
   RawMessage,
   RawPaymentAmountChoice,
   RawQuestion,
 } from '../types/arkham.js';
 import { CardDb, cleanCardText } from '../data/cardDb.js';
-import { tokenCount, unwrapCardContents } from './stateSerializer.js';
+import { tokenCount } from './tokens.js';
+import { attackRisk, baseActionOdds, investigatorLocationId, unwrapCardContents } from './tacticalSignals.js';
 
 export type QuestionCategory =
   | 'deck'
@@ -50,7 +52,7 @@ export interface FormattedOption {
     | 'auto_all'
     | 'other';
   rawTag: string;
-  basicProvokingAction?: boolean;
+  lethalOpportunityAttack?: boolean;
 }
 
 export interface FormattedChoiceQuestion {
@@ -651,16 +653,66 @@ function describeTarget(
   }
 }
 
-function isBasicProvokingAction(msg: RawMessage, investigatorId: string | undefined): boolean {
-  if (!investigatorId) return false;
-  return Boolean(msg.messages?.some((message) => {
-    if (!message || typeof message !== 'object' || !('tag' in message) ||
-        !('contents' in message) || !Array.isArray(message.contents)) return false;
-    const [actor, amountOrDraw, , usesAction] = message.contents;
-    if (actor !== investigatorId) return false;
-    if (message.tag === 'TakeResources') return usesAction === true;
-    return message.tag === 'DrawCards' && amountOrDraw?.cardDrawAction === true;
-  }));
+function provokingAction(msg: RawMessage, investigatorId: string): string | undefined {
+  const actions = extractAbilityActions(msg.ability?.type?.actions, 'en').map((a) => a.toLowerCase());
+  if (msg.ability?.type?.tag === 'ActionAbility' && !actions.some((a) => /^(fight|evade|parley|resign)$/.test(a))) {
+    return actions[0] ?? 'ability';
+  }
+  for (const m of msg.messages ?? []) {
+    if (!m || typeof m !== 'object' || !('tag' in m) || !('contents' in m)) continue;
+    const data = m.contents;
+    if (m.tag === 'Investigate' && data && typeof data === 'object' && 'investigateIsAction' in data &&
+        data.investigateIsAction === true && 'investigateInvestigator' in data && data.investigateInvestigator === investigatorId) return 'investigate';
+    if (!Array.isArray(data) || data[0] !== investigatorId) continue;
+    if (m.tag === 'TakeResources' && data[3] === true) return 'resource';
+    if (m.tag === 'DrawCards' && data[1]?.cardDrawAction === true) return 'draw';
+    if (m.tag === 'MoveAction' && data[3] === true) return 'move';
+    if (['InitiatePlayCard', 'InitiatePlayCardWithWindows'].includes(String(m.tag)) && data[5] === true) return 'play';
+  }
+  return undefined;
+}
+
+function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame, inv: RawInvestigator, db: CardDb) {
+  const add = (en: string, zh: string) => {
+    option.labelEn += ` [${en}]`;
+    option.labelZh += ` [${zh}]`;
+  };
+  const action = provokingAction(msg, inv.id);
+  if (action) {
+    const risk = attackRisk(game, inv, db, true, action);
+    if (risk) {
+      option.lethalOpportunityAttack = risk.lethal;
+      add(`${risk.lethal ? 'LETHAL AoO' : 'PROVOKES AoO'}: +${risk.damage} damage, +${risk.horror} horror${risk.uncertain ? ' (estimated)' : ''}`,
+        `${risk.lethal ? '致命借机攻击' : '引发借机攻击'}：${risk.damage}伤害、${risk.horror}恐惧${risk.uncertain ? '（估算）' : ''}`);
+    }
+  }
+  const actions = extractAbilityActions(msg.ability?.type?.actions, 'en').map((a) => a.toLowerCase());
+  const fight = /^FightLabel/.test(msg.tag);
+  const evade = /^EvadeLabel/.test(msg.tag);
+  const locId = msg.target?.tag === 'LocationTarget' && typeof msg.target.contents === 'string'
+    ? msg.target.contents : investigatorLocationId(inv);
+  const location = locId ? game.locations[locId] : undefined;
+  const enemy = msg.enemyId ? game.enemies[msg.enemyId] : undefined;
+  const investigate = action === 'investigate' || actions.includes('investigate');
+  const skill = msg.skillType?.toLowerCase();
+  const value = skill?.endsWith('willpower') ? inv.modifiedWillpower ?? inv.willpower
+    : skill?.endsWith('intellect') || investigate ? inv.modifiedIntellect ?? inv.intellect
+    : skill?.endsWith('agility') || evade ? inv.modifiedAgility ?? inv.agility
+    : inv.modifiedCombat ?? inv.combat;
+  const difficulty = fight ? enemy?.modifiedFight ?? enemy?.printedFight
+    : evade ? enemy?.modifiedEvade ?? enemy?.printedEvade
+    : investigate && location?.revealed ? location.modifiedShroud ?? location.printedShroud : null;
+  if (difficulty != null) {
+    const odds = baseActionOdds(game, value, difficulty);
+    if (odds) add(`base pass ${odds.label}; before ability/test modifiers`, `基础过检 ${odds.label}，未计能力修正`);
+  }
+  if (enemy && (fight || evade)) {
+    const text = db.getCardTextEn(enemy.cardCode, false);
+    const keyword = fight ? 'Retaliate' : 'Alert';
+    if (!enemy.exhausted && new RegExp(`\\b${keyword}\\b`, 'i').test(text.split('\n')[0])) {
+      add(`${keyword}: failure can trigger an attack`, `${keyword}：检定失败可能受攻击`);
+    }
+  }
 }
 
 function formatMessageOption(
@@ -878,7 +930,6 @@ function formatMessageOption(
           labelZh: '消耗1行动：从牌库抽1张牌',
           kind: 'action',
           rawTag: msg.tag,
-          basicProvokingAction: isBasicProvokingAction(msg, comp.investigatorId),
         };
       }
       if (comp.tag === 'InvestigatorComponent') {
@@ -893,7 +944,6 @@ function formatMessageOption(
             labelZh: `消耗1行动：${nameZh}获取1点资源`,
             kind: 'action',
             rawTag: msg.tag,
-            basicProvokingAction: isBasicProvokingAction(msg, comp.investigatorId),
           };
         }
         const isDmgHor = tt === 'DamageToken' || tt === 'HorrorToken';
@@ -1171,6 +1221,14 @@ export function formatQuestion(
   }
 
   const questionVersion = game.scenarioSteps;
+  const inv = Object.values(game.investigators).find((i) => i.playerId === aiPlayerId);
+  const formatChoice = (msg: RawMessage, index: number) => {
+    const option = formatMessageOption(msg, index, game, db);
+    if (option && inv && game.phase === 'InvestigationPhase' && !game.skillTest && !game.inSetup) {
+      annotateTactics(option, msg, game, inv, db);
+    }
+    return option;
+  };
   const makeIndexAnswer = (choice: number): AnswerPayload => ({
     tag: 'Answer',
     contents: { choice, playerId: aiPlayerId, questionVersion },
@@ -1263,7 +1321,7 @@ export function formatQuestion(
   ) {
     const rawChoices = curr.choices ?? [];
     const options = rawChoices
-      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .map(formatChoice)
       .filter((o): o is FormattedOption => o !== null);
     if (curr.tag === 'ChooseN' && curr.amount) {
       promptEnParts.push(`Choose ${curr.amount} (one at a time)`);
@@ -1308,7 +1366,7 @@ export function formatQuestion(
         rawTag: 'AutoAll',
       },
       ...rawChoices
-        .map((m, idx) => formatMessageOption(m, idx + 1, game, db))
+        .map((m, idx) => formatChoice(m, idx + 1))
         .filter((o): o is FormattedOption => o !== null),
     ];
     return {
@@ -1333,7 +1391,7 @@ export function formatQuestion(
         : (curr.choices as RawMessage[])
       : [];
     const options = rawGroups
-      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .map(formatChoice)
       .filter((o): o is FormattedOption => o !== null);
     return {
       kind: 'choice',
@@ -1367,7 +1425,7 @@ export function formatQuestion(
     const storyEn = extractFlavorText(curr.flavorText, db, 'en');
     const storyZh = extractFlavorText(curr.flavorText, db, 'zh');
     const options = rawChoices
-      .map((m, idx) => formatMessageOption(m, idx, game, db))
+      .map(formatChoice)
       .filter((o): o is FormattedOption => o !== null);
     return {
       kind: 'choice',

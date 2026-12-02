@@ -56,8 +56,9 @@ export interface RawInvestigator {
   skills?: string[];
   treacheries?: string[];
   hand?: RawCard[];
+  handSizeLimit?: number;
   discard?: RawCardContents[];
-  deck?: RawCardContents[];
+  deck?: RawCard[];
   deckSize?: number;
   connectedLocations?: string[];
   playProhibitions?: [string, unknown[]][];
@@ -226,6 +227,7 @@ interface RawCampaign {
   step?: RawCampaignStep | null;
   log?: unknown;
   chaosBag?: string[];
+  decks?: Record<string, RawCard[]>;
   resolutions?: Record<string, unknown>;
 }
 
@@ -275,7 +277,7 @@ export interface RawGame {
   enemies: Record<string, RawEnemy>;
   assets: Record<string, RawAsset>;
   treacheries?: Record<string, RawTreachery>;
-  events?: Record<string, { id: string; cardCode: string; controller?: string; placement?: RawPlacement }>;
+  events?: Record<string, { id: string; cardCode: string; controller?: string; owner?: string; placement?: RawPlacement; tokens?: TokenMap }>;
   skills?: Record<string, { id: string; cardCode: string; owner?: string }>;
   acts: Record<string, RawAct>;
   agendas: Record<string, RawAgenda>;

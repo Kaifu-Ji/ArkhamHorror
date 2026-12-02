@@ -8,6 +8,8 @@ export interface CardEntry {
   subname?: string;
   type_code?: string;
   type_name?: string;
+  subtype_code?: string;
+  restrictions?: { investigator?: Record<string, string> };
   faction_code?: string;
   faction_name?: string;
   cost?: number | null;

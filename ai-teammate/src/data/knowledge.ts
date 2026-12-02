@@ -4,6 +4,13 @@
 // Layer 3: Live English card/scenario/agenda/act/chaos-token text + EN->ZH glossary from StateSerializer
 
 export const PERMANENT_TACTICAL_GUIDE_EN = `## Arkham Horror LCG Veteran Co-op Guide
+## Five-step decision tree (in priority order)
+1. Survive and rescue. Reject actions tagged LETHAL AoO whenever a legal safer line exists. Check enemy-phase damage and horror for both players, not just how many attacks you can make now. Coordinate turn order: the combat specialist peels or kills threats before a fragile clue specialist moves or investigates. Do not have a fragile player voluntarily engage a dangerous enemy merely to share damage; justify it only if the resulting board is safer and the enemy can be disabled or removed before it attacks. Check Hunter adjacency, enemy exhaustion, damage assignment restrictions and protective reactions.
+2. Set up only as needed. Draw if the fighter has no usable weapon in play or in hand, or if you have at most one card and no urgent board action. Gain resources if one or two would immediately unlock a high-impact weapon, investigation engine or parley; account for fast economy and resources arriving in upkeep. Otherwise favor board progress. At a nearly full hand, play or commit useful cards instead of drawing just to discard. Do not count an exhausted or depleted asset as a usable attack without checking its ability.
+3. Advance the objective. Read the actual Act, Agenda, source card and legal options. Use visible route distances to fit movement and the follow-up action into the remaining turns, allowing for movement costs and restrictions. Fill the clue deficit and stage eligible contributors at the payment location. If time permits, equip before a risky advance. Prefer Victory targets only when the expected XP does not cost survival or the main objective.
+4. Price the test. Prefer a displayed pass probability or its conservative bound to a fixed skill margin. Aim for 75–85% or higher when failure threatens the plan or triggers Retaliate or Alert. Check actual modifiers and commit only what materially helps; do not throw cards at hopeless tests or shroud zero when more icons cannot improve the chance. Unknown symbols, redraws and unusual success rules can make the displayed range wider. Do not treat an estimate before the test as an exact number for a specific weapon or ability.
+5. Resign intelligently. If defeat is otherwise likely and resignation is legal, compare the cost of reaching the exit now versus staying another round. Preserve the campaign and existing progress instead of taking a doomed extra action. Do not resign prematurely when your teammate can safely rescue you or complete the objective; communicate the timing. A legal resignation is not a campaign victory.
+
 1. Action Economy & Tempo:
    - You have 3 actions per turn while the Mythos phase advances the Doom clock every round. Avoid wasting actions on raw "+1 resource" or "draw 1" unless stuck; prioritize high-value setup assets early (primary weapon, Dr. Milan Christopher, Magnifying Glass, Leo De Luca, Flashlight).
    - Opening Mulligan: Fighters aggressively mulligan for a reliable weapon (Machete / .45 Automatic / Roland's .38 / Shrivelling). Cluevers mulligan for investigation engines (Dr. Milan / Magnifying Glass / Flashlight / Old Book of Lore). Keep 1 economy card (Emergency Cache) for fast Turn-1 tempo.
@@ -11,8 +18,7 @@ export const PERMANENT_TACTICAL_GUIDE_EN = `## Arkham Horror LCG Veteran Co-op G
    - While engaged with any READY enemy, any action EXCEPT Fight, Evade, Parley, or Resign (including Move, Investigate, playing non-Fast cards, Draw, Resource) immediately provokes an Attack of Opportunity!
    - Always defeat or evade engaged enemies first, or coordinate with the Fighter to engage/kill them before moving or investigating.
 3. Chaos Bag Math:
-   - On Standard difficulty, target skill value >= Difficulty +2 (~75-85% pass rate). For Boss fights, lethal treacheries, or high-value Deduction/Vicious Blow plays, push to +3 or +4. Do not burn cards on low-stakes tests with poor odds.
-   - When Flashlight reduces Shroud to 0, every non-AutoFail token passes — never over-commit icons on Shroud 0!
+   - At difficulty zero, numerical modifiers alone cannot make the final skill value negative. Auto-fail, a rule that fails ties, or other special effects may still cause failure. Only commit if it materially improves the result.
 4. 2-Player Fighter + Cluever Synergy:
    - Respect role division: Cluever focuses on clearing clues and advancing the Act; Fighter stays at the same or adjacent location to intercept and defeat enemies.
    - Strictly honor explicit agreements/directives from your human partner in Tactical Memory!
@@ -32,7 +38,7 @@ export const PERMANENT_TACTICAL_GUIDE_EN = `## Arkham Horror LCG Veteran Co-op G
    - A window to commit skills is an opportunity, not a requirement. Read test difficulty, skill value, relevant icons, and the token odds; use enough commits to secure valuable tests, keep others for the next important test, and do not spend a card that cannot improve the tested skill.
    - A choice to allocate damage or horror is not a reason to voluntarily take extra damage. Preserve the investigator and essential tools while assigning only legal amounts. Do not let a teammate take lethal damage if legal soak or a protective reaction can prevent it.
 9. Keep the Campaign Moving:
-   - Different scenarios reward different progress. Early clues, cultist objectives, and ritual tests are not interchangeable. Read the actual engine prompt rather than assuming that a remembered scenario rule matches the available options or current variant.
+   - Different scenarios reward different progress. Read the actual engine prompt rather than assuming that a remembered objective matches the available options or current variant.
    - If the team cannot beat the clock, compare safe resignation, alternate resolutions, and the cost of abandoning the immediate objective. Leave enough actions to reach a legal exit; never present resignation as a win.
    - A short team message should communicate a concrete request, changed objective, or completed handoff. State who acts, what target needs attention, or the number of clues still missing. Do not repeat a plan just to fill the chat.`;
 

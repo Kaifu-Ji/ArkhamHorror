@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { loadConfig } from './config.js';
 import { ArkhamApiClient } from './connector/arkhamApi.js';
 import { CardDb, normalizeCardCode } from './data/cardDb.js';
-import { getPresetDeck, PRESET_DECKS } from './data/presetDecks.js';
+import { getPresetDeck, planUpgrade } from './data/presetDecks.js';
 import { DecisionRouter, type BrainDecisionOutcome } from './brain/decisionRouter.js';
 import { SystemOneClient } from './brain/systemOneClient.js';
 import { createSystem2Client } from './brain/systemTwoClient.js';
@@ -21,24 +21,30 @@ import { serializeGameState } from './translator/stateSerializer.js';
 import type { TokenUsage } from './types/ai.js';
 import type { ArkhamDBDecklist, RawGame, RawQuestion } from './types/arkham.js';
 
+export { planUpgrade } from './data/presetDecks.js';
+
 const exec = promisify(execFile);
 const campaignScenarios = ['01104', '01120', '01142'];
 const accountPrefix = 'arkham_dual_ai';
+export const DUAL_AI_PRESET_IDS = ['zoey-guardian', 'daisy-seeker'] as const;
 
-export function planUpgrade(deck: ArkhamDBDecklist, availableXp: number) {
-  const slots = { ...deck.slots };
-  const upgrades = PRESET_DECKS.find((preset) => preset.investigatorCode === normalizeCardCode(deck.investigator_code))?.upgrades ?? [];
-  const added: string[] = [];
-  let spent = 0;
-  for (const [from, to, xp] of upgrades) {
-    while ((slots[from] ?? 0) > 0 && (slots[to] ?? 0) < 2 && spent + xp <= availableXp) {
-      if (--slots[from] === 0) delete slots[from];
-      slots[to] = (slots[to] ?? 0) + 1;
-      spent += xp;
-      added.push(to);
-    }
-  }
-  return { deck: { ...deck, slots }, added, spent };
+type CampaignUpgradeSeat = { playerId: string; deck: ArkhamDBDecklist; xpSpent: number };
+type CampaignInvestigator = RawGame['investigators'][string];
+
+export function planCampaignUpgrade(
+  seat: Pick<CampaignUpgradeSeat, 'deck' | 'xpSpent'>,
+  investigator: Pick<CampaignInvestigator, 'xp' | 'spentXp'>,
+) {
+  // UpdateDeck marks all earned XP as spent in the engine, irrespective of purchases.
+  const availableXp = Math.max(0, (investigator.xp ?? 0) - seat.xpSpent);
+  return { ...planUpgrade(seat.deck, availableXp), availableXp };
+}
+
+export function hasCampaignUpgrade(seats: readonly CampaignUpgradeSeat[], investigators: readonly CampaignInvestigator[]) {
+  return seats.some((seat) => {
+    const investigator = investigators.find((i) => i.playerId === seat.playerId);
+    return investigator && !investigator.eliminated && planCampaignUpgrade(seat, investigator).spent > 0;
+  });
 }
 
 export function questionGuard(limit = 5) {
@@ -116,7 +122,7 @@ function currentScenario(game: RawGame) {
   return normalizeCardCode((game.scenario ?? game.mode?.These?.[1] ?? game.mode?.That)?.id);
 }
 
-function snapshot(game: RawGame, fallbackRounds: number) {
+function snapshot(game: RawGame, fallbackRounds: number, seats: readonly CampaignUpgradeSeat[]) {
   const campaign = game.campaign ?? game.mode?.These?.[0] ?? game.mode?.This;
   return {
     state: game.gameState.tag, outcome: game.outcome, rounds: game.roundCount ?? fallbackRounds,
@@ -124,7 +130,8 @@ function snapshot(game: RawGame, fallbackRounds: number) {
     steps: game.scenarioSteps, resolutions: campaign?.resolutions, campaignLog: campaign?.log,
     questions: Object.values(game.question).map((q) => unlabel(q).tag),
     investigators: Object.values(game.investigators).map((i) => ({
-      code: i.cardCode, xp: i.xp, spentXp: i.spentXp,
+      code: i.cardCode, xp: i.xp, spentXp: seats.find((s) => s.playerId === i.playerId)?.xpSpent,
+      engineSpentXp: i.spentXp,
       physicalTrauma: i.physicalTrauma, mentalTrauma: i.mentalTrauma,
     })),
   };
@@ -203,7 +210,7 @@ async function main() {
     }
   }
 
-  const seats = ['roland-guardian', 'daisy-seeker'].map((presetId, n) => {
+  const seats = DUAL_AI_PRESET_IDS.map((presetId, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
     const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
     const system2 = createSystem2Client(cfg.system2, deadline);
@@ -290,9 +297,9 @@ async function main() {
       }
       if (game.phase === 'InvestigationPhase' && phase !== game.phase && !game.inSetup) rounds++;
       phase = game.phase;
-      if (nextScenario) scenarios[scenario] = snapshot(game, rounds);
+      if (nextScenario) scenarios[scenario] = snapshot(game, rounds, seats);
       else if (scenarios[scenario]) {
-        const transition = snapshot(game, rounds);
+        const transition = snapshot(game, rounds, seats);
         scenarios[scenario] = {
           ...transition,
           rounds: scenarios[scenario].rounds,
@@ -346,18 +353,17 @@ async function main() {
       if (questionTag === 'ChooseUpgradeDeck') {
         const inv = Object.values(game.investigators).find((i) => i.playerId === seat.playerId);
         if (!inv) throw new Error(`No investigator for seat ${seat.n}'s upgrade prompt`);
-        const earned = inv.xp ?? 0;
-        const upgrade = planUpgrade(seat.deck, Math.max(0, earned - Math.max(inv.spentXp ?? 0, seat.xpSpent)));
+        const upgrade = planCampaignUpgrade(seat, inv);
         decisionMs = performance.now() - t;
         deadline.throwIfAborted();
         await seat.api.upgradeDeck(gameId, inv.id, upgrade.added.length ? upgrade.deck : undefined);
         seat.deck = upgrade.deck;
         seat.xpSpent += upgrade.spent;
         outcome = { tier: 'L0', selectedLabelZh: `卡组升级：${upgrade.added.map((c) => db.getCardNameEn(c)).join(', ') || '保留原组'}`,
-          reasoningZh: `可用 XP ${earned - (inv.spentXp ?? 0)}，购买花费 ${upgrade.spent} XP`, escalationReason: null };
+          reasoningZh: `可用 XP ${upgrade.availableXp}，购买花费 ${upgrade.spent} XP`, escalationReason: null };
       } else {
         if (question.kind === 'unsupported') throw new Error(`Seat ${seat.n}: ${question.reasonZh}`);
-        const state = serializeGameState(game, seat.playerId, db);
+        const state = serializeGameState(game, seat.playerId, db, seat.deck);
         state.roundHint = Math.max(1, game.roundCount ?? rounds);
         const selected = question.kind === 'deck' ? {
           tier: 'L0' as const, answerPayload: question.buildAnswer(seat.deck),
@@ -371,8 +377,8 @@ async function main() {
           const current = scenarioState?.campaignStep ?? scenarioState?.step ?? campaign?.step;
           const mayUpgrade = current?.tag === 'ContinueCampaignStep' &&
             (current.contents as { canUpgradeDecks?: boolean } | undefined)?.canUpgradeDecks === true;
-          const hasXp = Object.values(game.investigators).some((i) => !i.eliminated && (i.xp ?? 0) > (i.spentXp ?? 0));
-          if (mayUpgrade && hasXp && !upgradesRequested.has(scenario) &&
+          if (mayUpgrade && !upgradesRequested.has(scenario) &&
+            hasCampaignUpgrade(seats, Object.values(game.investigators)) &&
             ['ScenarioStep', 'ScenarioStepWithOptions'].includes(next.tag)) {
             upgradesRequested.add(scenario);
             selected.answerPayload = { tag: 'CampaignStepAnswer', contents: {
@@ -417,7 +423,7 @@ async function main() {
     ]))]));
     writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({
       status, failure, gameId, difficulty, submitted, elapsedMs: performance.now() - started,
-      elapsedByScenarioMs: elapsed, lastBoard: lastGame && snapshot(lastGame, rounds), scenarios, stats, compute,
+      elapsedByScenarioMs: elapsed, lastBoard: lastGame && snapshot(lastGame, rounds, seats), scenarios, stats, compute,
     }, null, 2));
     console.log(`[dual-ai] ${status} | ${path.join(dir, 'summary.json')}`);
   }

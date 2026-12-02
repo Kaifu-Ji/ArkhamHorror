@@ -27,6 +27,8 @@ test('recommendPartnerDeck pairs Guardian / combat-leaning humans with Daisy Wal
   const forZoeyDbOnly = recommendPartnerDeck(['02001'], { cardDb: testDb });
   assert.equal(forZoeyDbOnly.id, 'daisy-seeker');
 
+  assert.equal(recommendPartnerDeck(['c02001']).id, 'daisy-seeker');
+
   // Tony Morgan (non-Seeker combat-leaning Rogue)
   const forTony = recommendPartnerDeck(['06003'], { cardDb: testDb });
   assert.equal(forTony.id, 'daisy-seeker');

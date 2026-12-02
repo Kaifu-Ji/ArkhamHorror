@@ -87,7 +87,7 @@ export class DecisionRouter {
           },
           {
             role: 'user',
-            content: `Generate a concise opening 2-player cooperation playbook (max 160 Chinese characters) and 1-sentence scenario goal.\n\n${state.summaryEn}`,
+            content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Do not infer draw order or your partner's deck.\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
           },
         ],
         { jsonMode: true, maxTokens: 500 },
@@ -312,6 +312,7 @@ export class DecisionRouter {
 
     const userPrompt = [
       state.summaryEn,
+      question.category === 'mulligan' ? state.ownDeckForOpening : '',
       keywordSection,
       this.choiceCoachAdvice(state, question),
       memorySection ? `## Tactical Memory\n${memorySection}` : '',

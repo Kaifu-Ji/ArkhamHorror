@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getPresetDeck } from '../src/data/presetDecks.js';
-import { modelBill, planUpgrade, questionGuard } from '../src/dualAiRunner.js';
+import { getPresetDeck, planUpgrade } from '../src/data/presetDecks.js';
+import { DUAL_AI_PRESET_IDS, hasCampaignUpgrade, modelBill, planCampaignUpgrade, questionGuard } from '../src/dualAiRunner.js';
+import type { RawInvestigator } from '../src/types/arkham.js';
 
 test('upgrades spend within the budget and replace cards without exceeding copy limits', () => {
   const daisy = getPresetDeck('daisy-seeker').decklist;
@@ -13,9 +14,54 @@ test('upgrades spend within the budget and replace cards without exceeding copy 
   assert.equal(later.deck.slots['02150'], 2);
   assert.equal(later.deck.slots['01040'], 2);
   assert.equal(later.deck.slots['02108'], 2);
+  assert.equal(later.deck.slots['03270'], 2);
   const size = (slots: Record<string, number>) => Object.values(slots).reduce((a, b) => a + b, 0);
   assert.equal(size(later.deck.slots), size(daisy.slots));
   assert.equal(planUpgrade(getPresetDeck('roland-guardian').decklist, 1).spent, 0);
+});
+
+test('Zoey and Daisy have non-conflicting 0 XP lists and 12 XP routes', () => {
+  const [zoey, daisy] = DUAL_AI_PRESET_IDS.map(getPresetDeck);
+  assert.deepEqual([zoey.investigatorCode, daisy.investigatorCode], ['02001', '01002']);
+  for (const fighter of [zoey, getPresetDeck('roland-guardian')]) {
+    assert.equal(fighter.decklist.slots['01033'], undefined);
+  }
+  assert.equal(daisy.decklist.slots['01033'], 2);
+  for (const preset of [zoey, daisy]) {
+    const base = preset.decklist;
+    assert.equal(planUpgrade(base, 0).spent, 0);
+    const cap = planUpgrade(base, 12);
+    assert.equal(cap.spent, 12);
+    assert.equal(planUpgrade(cap.deck, 100).spent, 0);
+    const signatures = preset === zoey ? ['02006', '02007'] : ['01008', '01009'];
+    for (const code of [...signatures, '01000']) assert.equal(cap.deck.slots[code], 1);
+  }
+});
+
+test('runner carries forward its own unspent XP when the engine reports it as spent', () => {
+  const zoey = { playerId: 'zoey', deck: getPresetDeck('zoey-guardian').decklist, xpSpent: 0 };
+  const daisy = { playerId: 'daisy', deck: getPresetDeck('daisy-seeker').decklist, xpSpent: 0 };
+  const inv: RawInvestigator = { id: 'c02001', playerId: 'zoey', cardCode: '02001', xp: 3, spentXp: 0 };
+  const first = planCampaignUpgrade(zoey, inv);
+  assert.equal(first.spent, 2);
+  const after = { ...zoey, deck: first.deck, xpSpent: first.spent };
+
+  // A no-purchase prompt is possible when the other seat can upgrade instead.
+  const carried = { ...inv, spentXp: 3 };
+  assert.equal(planCampaignUpgrade(after, carried).availableXp, 1);
+  assert.equal(hasCampaignUpgrade([after, daisy], [carried]), false);
+  const daisyInv: RawInvestigator = { id: 'c01002', playerId: 'daisy', cardCode: '01002', xp: 1 };
+  assert.equal(hasCampaignUpgrade([after, daisy], [carried, daisyInv]), true);
+  assert.equal(planCampaignUpgrade(after, carried).spent, 0);
+
+  const next = { ...carried, xp: 4, spentXp: 4 };
+  assert.equal(hasCampaignUpgrade([after, daisy], [next]), true);
+  assert.equal(hasCampaignUpgrade([after, daisy], [{ ...next, eliminated: true }]), false);
+  const second = planCampaignUpgrade(after, next);
+  assert.equal(second.availableXp, 2);
+  assert.deepEqual(second.added, ['01028']);
+  assert.equal(second.deck.slots['01028'], 2);
+  assert.equal(hasCampaignUpgrade([{ ...after, deck: second.deck, xpSpent: first.spent + second.spent }], [next]), false);
 });
 
 test('loop guard isolates questions and aborts before submitting a sixth repeat', () => {

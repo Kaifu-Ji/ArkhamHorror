@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import type { AppConfig } from '../config.js';
-import type { AnswerPayload, RawGame, RawQuestion } from '../types/arkham.js';
+import type { AnswerPayload, ArkhamDBDecklist, RawGame, RawQuestion } from '../types/arkham.js';
 import type {
   BrainTier,
   PendingSuggestion,
@@ -40,6 +40,7 @@ export class AiGameSession {
   private lastScenarioSteps = -1;
 
   private presetDeckId: string;
+  private selectedDeck?: ArkhamDBDecklist;
   private mode: PlayMode;
   private modeBeforeUnsupported: PlayMode | null = null;
   private activity: SessionActivity = 'idle';
@@ -411,7 +412,7 @@ export class AiGameSession {
     this.lastScenarioSteps = game.scenarioSteps;
 
     if (this.playerId) {
-      this.latestState = serializeGameState(game, this.playerId, this.db);
+      this.latestState = serializeGameState(game, this.playerId, this.db, this.selectedDeck);
       this.memoryStore.updateIdentity(this.gameId, {
         scenarioName: this.latestState.scenarioNameZh,
         aiInvestigatorCode: this.latestState.aiInvestigatorCode ?? undefined,
@@ -488,7 +489,7 @@ export class AiGameSession {
     this.handlingQuestionKey = qKey;
 
     try {
-      const state = this.latestState ?? serializeGameState(game, this.playerId, this.db);
+      const state = this.latestState ?? serializeGameState(game, this.playerId, this.db, this.selectedDeck);
       const formatted = formatQuestion(rawQuestion, game, this.playerId, this.db);
 
       // 1. Unsupported rare Question -> pause gracefully, notify user, never soft-lock
@@ -550,6 +551,7 @@ export class AiGameSession {
           : chosenPreset;
 
         this.presetDeckId = finalPreset.id;
+        this.selectedDeck = finalPreset.decklist;
         const payload = formatted.buildAnswer(finalPreset.decklist);
         this.lastActionLabel = `选择牌组：${finalPreset.investigatorNameZh}`;
         this.memoryStore.recordDecisionReasoning(

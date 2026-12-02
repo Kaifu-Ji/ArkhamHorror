@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CardDb } from '../src/data/cardDb.js';
-import { formatCoachHints } from '../src/brain/coachRules.js';
 import { formatQuestion } from '../src/translator/choiceFormatter.js';
 import { serializeGameState } from '../src/translator/stateSerializer.js';
 import type { RawGame } from '../src/types/arkham.js';
@@ -254,68 +253,40 @@ test('active Acts serialize fixed and per-player clue costs and the explicit def
   assert.match(serializeGameState(game, 'ai-player', db).summaryEn, /team spendable clues 4 \/ required 5 \(need 1 more\)/);
 });
 
-test('coach prepares for the Ghoul Priest only on the active front of Gathering Act 2', () => {
+test('public tactical math is unchanged by scenario code and hides unrevealed data', () => {
   const game = buildSampleGame();
   game.skillTest = null;
-  game.acts = { '01109': { id: '01109', sequence: { tag: 'Sequence', contents: [2, 'A'] } } };
-  const hints = () => serializeGameState(game, 'ai-player', testDb).coachHints;
-  assert.match(hints().find((hint) => hint.id === 'gathering-act-two-prep')?.text ?? '', /ally with horror soak.*before advancing/);
-  assert.doesNotMatch(hints().map((hint) => hint.text).join(' '), /damage-dealing weapon/);
   const investigator = game.investigators['01001'];
-  game.assets['ally'] = { id: 'ally', cardCode: '01018', slots: ['AllySlot'], sanity: 1 };
-  investigator.assets!.push('ally');
-  assert.match(hints()[0]?.text ?? '', /Hallway must hold 6 clues/);
-  assert.doesNotMatch(hints()[0]?.text ?? '', /get .* in play/, 'team already has a weapon and horror soak');
-  investigator.assets = [];
-  assert.match(hints().find((hint) => hint.id === 'gathering-act-two-prep')?.text ?? '', /weapon and an ally/);
-  game.acts['01109'].sequence = { tag: 'Sequence', contents: [2, 'B'] };
-  assert.equal(hints().length, 0);
-  game.acts['01109'].sequence = [2, 'A'];
-  game.scenario!.id = '01120';
-  assert.deepEqual(hints().map((hint) => hint.id), ['midnight-masks-cultist-clock']);
-  game.scenario!.id = '01142';
-  assert.deepEqual(hints().map((hint) => hint.id), ['devourer-below-ritual-clock']);
-  game.scenario!.id = '01104';
-  game.inSetup = true;
-  assert.equal(hints().length, 0);
+  investigator.tokens = { Damage: 8, Resource: 0 };
+  game.totalDoom = undefined;
+  game.assets['asset-1'].tokens = { Doom: 1 };
+  game.locations['far'] = { id: 'far', cardCode: '99999', revealed: true, tokens: { Clue: 2 } };
+  game.locations['loc-hall'].connectedLocations!.push('far');
+  const db = CardDb.fromInMemory([
+    { code: '99999', name: 'Exit', text: 'Resign. Leave.', victory: 1 },
+    { code: '01020', name: 'Rifle', traits: 'Weapon.', text: '[action]: Fight. This attack deals +2 damage.' },
+    { code: '01087', name: 'Tool', type_code: 'asset', text: 'Investigate.', cost: 2 },
+  ]);
+  const inspect = () => serializeGameState(game, 'ai-player', db);
+  const original = inspect();
+  assert.match(original.summaryEn, /Exit: 2 moves \(2 clues, Victory 1, printed Resign/);
+  assert.match(original.summaryEn, /Rifle: 3 damage\/hit.*1 hits/);
+  assert.match(original.compactStateForL1, /LETHAL enemy-phase threat 1 damage\/1 horror/);
+  assert.match(original.compactStateForL1, /Tool \(2 resource gap at printed cost\).*Hand 2\/8 base/);
+  assert.match(original.summaryEn, /total doom 3 \/ threshold 3/);
+  game.scenario!.id = '99998';
+  assert.deepEqual(inspect().coachHints, original.coachHints);
+  assert.deepEqual(original.coachHints.map(({ id }) => id), ['enemy-phase-survival']);
+  game.assets['asset-1'].health = 1;
+  assert.equal(inspect().coachHints.length, 0, 'controllable soak changes the lethal threshold');
 });
 
-test('coach warns at two sanity and adds the Gathering agenda warning only near its threshold', () => {
-  const game = buildSampleGame();
-  game.skillTest = null;
-  game.leadInvestigatorId = '01001';
-  game.agendas['01105'].sequence = { agendaSequenceStep: 1, agendaSequenceSide: 'A' };
-  const investigator = game.investigators['01001'];
-  investigator.tokens = [['Horror', 1], ['Horror', 2]];
-  const hints = () => serializeGameState(game, 'ai-player', testDb).coachHints.map((hint) => hint.text);
-  assert.ok(hints().some((text) => /Roland Banks has 2 sanity left/.test(text)));
-  assert.ok(hints().some((text) => /Agenda 1 .* its 2 horror could defeat lead investigator Roland Banks/.test(text)));
-  game.agendas['01105'].modifiedDoomThreshold = 4;
-  assert.equal(hints().length, 1);
-  investigator.tokens = { Horror: 2 };
-  assert.equal(hints().length, 0);
-});
-
-test('Hunting Nightgaunt advice needs engagement or the matching evade test, not just a copy on the board', () => {
-  const game = buildSampleGame();
-  const enemy = game.enemies['enemy-1'];
-  enemy.cardCode = '01172';
-  const hasHint = () => serializeGameState(game, 'ai-player', testDb).coachHints.some((hint) => hint.id === 'hunting-nightgaunt-evade');
-  assert.equal(hasHint(), false, 'unrelated combat test');
-  game.skillTest!.action = 'Evade';
-  game.skillTest!.target = { tag: 'EnemyTarget', contents: enemy.id };
-  assert.equal(hasHint(), true);
-  game.skillTest = null;
-  assert.equal(hasHint(), true);
-  enemy.engagedInvestigators = ['01002'];
-  assert.equal(hasHint(), false, 'only the other investigator is engaged');
-});
-
-test('coach warns about a lethal opportunity attack only for a ready engaged enemy and a confirmed provoking action', () => {
+test('choices tag aggregate opportunity attacks and distinguish action costs from free effects', () => {
   const game = buildSampleGame();
   game.skillTest = null;
   game.investigators['01001'].tokens = { Damage: 8 };
   const enemy = game.enemies['enemy-1'];
+  game.enemies['enemy-2'] = { ...enemy, id: 'enemy-2' };
   const draft = (usesAction: boolean) => formatQuestion({
     tag: 'PlayerWindowChooseOne',
     choices: [
@@ -324,24 +295,40 @@ test('coach warns about a lethal opportunity attack only for a ready engaged ene
         component: { tag: 'InvestigatorComponent', investigatorId: '01001', tokenType: 'ResourceToken' },
         messages: [{ tag: 'TakeResources', contents: ['01001', 1, { tag: 'ResourceSource' }, usesAction] }],
       },
+      { tag: 'AbilityLabel', ability: { type: { tag: 'ActionAbility', actions: 'Fight' } } },
+      { tag: 'AbilityLabel', ability: { type: { tag: 'ActionAbility', actions: 'Investigate' } } },
       { tag: 'EndTurnButton' },
     ],
   }, game, 'ai-player', testDb);
   const advice = (usesAction: boolean) => {
     const question = draft(usesAction);
     assert.equal(question.kind, 'choice');
-    return formatCoachHints(serializeGameState(game, 'ai-player', testDb).coachHints, question);
+    assert.doesNotMatch(question.options[1].labelEn, /AoO/);
+    assert.match(question.options[2].labelEn, /base pass 67%/);
+    return question.options[0].labelEn;
   };
-  assert.match(advice(true), /Ghoul Minion \(1 damage vs 1 health\).*without soak or cancellation/);
-  assert.equal(advice(false), '');
+  assert.match(advice(true), /LETHAL AoO: \+2 damage, \+2 horror/);
+  assert.doesNotMatch(advice(false), /AoO/);
+  delete game.enemies['enemy-2'];
   enemy.exhausted = true;
-  assert.equal(advice(true), '');
+  assert.doesNotMatch(advice(true), /AoO/);
   enemy.exhausted = false;
   enemy.modifiers = [{ type: { tag: 'CannotMakeAttacksOfOpportunity' } }];
-  assert.equal(advice(true), '');
+  assert.doesNotMatch(advice(true), /AoO/);
   enemy.modifiers = [];
   game.investigators['01001'].modifiers = [{ type: { tag: 'ActionDoesNotCauseAttacksOfOpportunity', contents: 'Resource' } }];
-  assert.equal(advice(true), '');
+  assert.doesNotMatch(advice(true), /AoO/);
+});
+
+test('active test reports bounded redraw odds and all three commit alternatives', () => {
+  const game = buildSampleGame();
+  const breakdown = game.skillTest!.valueBreakdown!;
+  breakdown.tokens.push({
+    face: 'CurseToken', count: 1, value: -2, autoFail: false, autoSuccess: false, revealsAnother: true,
+  });
+  const result = serializeGameState(game, 'ai-player', testDb);
+  assert.equal(result.skillTestWinRate, null, 'a one-token calculation is not exact for redraws');
+  assert.match(result.compactStateForL1, /pass rate 60%–80%.*\+3 -> 60%–80%/);
 });
 
 test('StateSerializer uses engine-computed stats, calculates skill test win rate, builds EN->ZH glossary, and detects keywords', () => {
@@ -383,6 +370,40 @@ test('StateSerializer strictly strips hidden deck order, encounter deck, partner
   assert.ok(result.summaryEn.includes('Dark narrow hallway back side.'));
   // Facedown card in hand is masked
   assert.ok(result.summaryEn.includes('[Facedown Card]'));
+});
+
+test('opening deck and remaining draws are unordered and update when cards are seen', () => {
+  const game = buildSampleGame();
+  const inv = game.investigators['01001'];
+  const gun = { id: 'gun-do-not-print', cardCode: '01016' };
+  const tool = { id: 'tool-do-not-print', cardCode: '01087' };
+  const weakness = { id: 'weak-do-not-print', cardCode: '01007' };
+  const db = CardDb.fromInMemory([
+    { code: '01016', name: 'Weapon', traits: 'Weapon.', text: 'Fight.' },
+    { code: '01087', name: 'Clue Tool', text: 'Investigate.' },
+    { code: '01007', name: 'Known Weakness', subtype_code: 'weakness' },
+  ]);
+  game.campaign = { decks: { [inv.id]: [gun, tool, weakness] } };
+  inv.hand = [];
+  inv.deck = [gun, tool, weakness];
+  inv.deckSize = 3;
+  const inspect = () => serializeGameState(game, 'ai-player', db);
+  const initial = inspect();
+  assert.match(initial.ownDeckForOpening ?? '', /Weapons: Weapon x1.*\nClue engines: Clue Tool x1.*\nWeaknesses: Known Weakness x1/);
+  assert.match(initial.summaryEn, /Weapons 1 \(Weapon x1; about 33% per draw\).*Clue engines 1.*Weaknesses 1/);
+  assert.doesNotMatch(JSON.stringify(initial), /do-not-print/);
+  inv.deck = [weakness, gun, tool];
+  game.campaign.decks![inv.id] = [tool, weakness, gun];
+  assert.deepEqual(inspect(), initial);
+  inv.deck = undefined;
+  inv.deckSize = 1;
+  inv.discard = [weakness];
+  game.assets[gun.id] = { ...gun, owner: inv.id };
+  assert.match(inspect().summaryEn, /estimate; unknown cards may remain.*Weapons 0.*Clue engines 1.*Weaknesses 0/);
+  inv.hand = [tool];
+  inv.deckSize = 0;
+  assert.match(inspect().summaryEn, /Draw pile empty/);
+  assert.equal(inspect().ownDeckForOpening, initial.ownDeckForOpening);
 });
 
 test('StateSerializer parses raw Haskell wire format (tuple tokens, placement AtLocation, mode.These)', () => {

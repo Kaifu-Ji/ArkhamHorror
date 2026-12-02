@@ -1,5 +1,5 @@
 import type { ArkhamDBDecklist } from '../types/arkham.js';
-import type { CardDb } from './cardDb.js';
+import { normalizeCardCode, type CardDb } from './cardDb.js';
 
 export interface PresetDeck {
   id: string;
@@ -44,13 +44,13 @@ export const PRESET_DECKS: PresetDeck[] = [
         '01023': 2, // Dodge
         '01025': 2, // Vicious Blow
         '01030': 2, // Magnifying Glass
-        '01033': 2, // Dr. Milan Christopher
         '01037': 2, // Working a Hunch
         '01039': 2, // Deduction
         '01087': 2, // Flashlight
         '01088': 2, // Emergency Cache
         '01089': 2, // Guts
         '01091': 2, // Overpower
+        '01093': 2, // Unexpected Courage
       },
       sideSlots: {},
       meta: JSON.stringify({ card_pool: 'core' }),
@@ -69,6 +69,7 @@ export const PRESET_DECKS: PresetDeck[] = [
       ['01039', '02150', 2], // Deduction (2)
       ['01030', '01040', 1], // Magnifying Glass (1)
       ['01035', '02108', 1], // Pathfinder (1) for Medical Texts
+      ['01065', '03270', 2], // Ward of Protection (2) to protect either investigator
     ],
     decklist: {
       id: 'ai-preset-daisy-01002',
@@ -98,6 +99,50 @@ export const PRESET_DECKS: PresetDeck[] = [
       },
       sideSlots: {},
       meta: JSON.stringify({ card_pool: 'core' }),
+      taboo_id: null,
+    },
+  },
+  {
+    id: 'zoey-guardian',
+    investigatorCode: '02001',
+    investigatorNameZh: '佐伊·萨马拉斯',
+    investigatorNameEn: 'Zoey Samaras',
+    role: 'fighter',
+    roleLabelZh: '主力战斗 / 队友保护',
+    summaryZh: '大砍刀 + .45 手枪 + 有备无患，稳定找武器；靠嘲讽和十字架接怪清场，用闪避保护队友、幸运补救检定。',
+    upgrades: [
+      ['01018', '01028', 2], // Beat Cop (2)
+      ['01025', '02299', 2], // Vicious Blow (2)
+      ['01016', '03190', 2], // .45 Automatic (2)
+    ],
+    decklist: {
+      id: 'ai-preset-zoey-02001',
+      name: 'AI 队友：佐伊·萨马拉斯（主力战斗/队友保护）',
+      url: null,
+      investigator_code: '02001',
+      investigator_name: 'Zoey Samaras',
+      slots: {
+        '02006': 1, // Zoey's Cross
+        '02007': 1, // Smite the Wicked
+        '01000': 1, // Random Basic Weakness
+        '01020': 2, // Machete
+        '01016': 2, // .45 Automatic
+        '02184': 2, // Prepared for the Worst
+        '01018': 2, // Beat Cop
+        '01021': 2, // Guard Dog
+        '02017': 2, // Taunt
+        '01023': 2, // Dodge
+        '01025': 2, // Vicious Blow
+        '01022': 2, // Evidence!
+        '01080': 2, // Lucky!
+        '01087': 2, // Flashlight
+        '01088': 2, // Emergency Cache
+        '01089': 2, // Guts
+        '01091': 2, // Overpower
+        '01093': 2, // Unexpected Courage
+      },
+      sideSlots: {},
+      meta: JSON.stringify({ card_pool: 'all' }),
       taboo_id: null,
     },
   },
@@ -189,6 +234,22 @@ export function getPresetDeck(idOrCode?: string | null): PresetDeck {
   return found ?? PRESET_DECKS[0];
 }
 
+export function planUpgrade(deck: ArkhamDBDecklist, availableXp: number) {
+  const slots = { ...deck.slots };
+  const upgrades = PRESET_DECKS.find((preset) => preset.investigatorCode === normalizeCardCode(deck.investigator_code))?.upgrades ?? [];
+  const added: string[] = [];
+  let spent = 0;
+  for (const [from, to, xp] of upgrades) {
+    while ((slots[from] ?? 0) > 0 && (slots[to] ?? 0) < 2 && spent + xp <= availableXp) {
+      if (--slots[from] === 0) delete slots[from];
+      slots[to] = (slots[to] ?? 0) + 1;
+      spent += xp;
+      added.push(to);
+    }
+  }
+  return { deck: { ...deck, slots }, added, spent };
+}
+
 export interface PartnerInvestigatorHint {
   cardCode: string;
   classSymbol?: string | null;
@@ -230,7 +291,7 @@ export function recommendPartnerDeck(
       } else if (intellect >= 4 || intellect > combat) {
         hasCluever = true;
       }
-    } else if (code === '01001') {
+    } else if (code === '01001' || code === '02001') {
       hasFighter = true;
     } else if (code === '01002') {
       hasCluever = true;
