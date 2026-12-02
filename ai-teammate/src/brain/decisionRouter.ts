@@ -310,6 +310,17 @@ Give the whole team one concise round assessment. Agenda text describes rules an
     return null;
   }
 
+  private safestFallback(question: FormattedChoiceQuestion, hint?: SystemOneResult) {
+    const candidates = question.options.map((option, i) => ({
+      option,
+      risk: (option.lethalOpportunityAttack ? 8 : option.opportunityAttack ? 2 : 0) + (option.earlyResign ? 4 : 0),
+      probability: hint?.probabilities[`opt_${i}`] ?? (hint?.chosenAnswerIndex === option.answerIndex ? hint.topProbability : 0),
+      confirmation: ['pass', 'apply_results', 'start_test'].includes(option.kind) ? 1 : 0,
+    })).sort((a, b) => a.risk - b.risk || b.probability - a.probability || b.confirmation - a.confirmation);
+    if (!candidates.length) throw new Error(`No legal choice for ${question.rawTag}`);
+    return candidates[0].option;
+  }
+
   private async decideChoiceWithL2(
     gameId: string,
     state: SerializedGameState,
@@ -318,11 +329,7 @@ Give the whole team one concise round assessment. Agenda text describes rules an
     s1Hint?: SystemOneResult,
   ): Promise<BrainDecisionOutcome> {
     if (!this.system2.isConfigured) {
-      // Safe deterministic fallback if no System 2 credentials are configured
-      const fallbackOpt =
-        question.options.find((o) => o.kind === 'pass') ??
-        question.options.find((o) => o.kind === 'start_test') ??
-        question.options[0];
+      const fallbackOpt = this.safestFallback(question, s1Hint);
       return {
         tier: 'L2',
         answerPayload: question.buildAnswer(fallbackOpt.answerIndex),
@@ -385,7 +392,7 @@ Give the whole team one concise round assessment. Agenda text describes rules an
       { jsonMode: true },
     );
 
-    let chosenIndex = question.options[0].answerIndex;
+    let chosenOpt = this.safestFallback(question, s1Hint);
     let reasoningZh = 'L2 战术规划完成。';
     let turnPlanZh = '';
     let chatCalloutZh = '';
@@ -398,12 +405,9 @@ Give the whole team one concise round assessment. Agenda text describes rules an
         chat_callout_zh?: string;
       }>(res.text);
 
-      if (
-        typeof parsed.choice_index === 'number' &&
-        question.options.some((o) => o.answerIndex === parsed.choice_index)
-      ) {
-        chosenIndex = parsed.choice_index;
-      }
+      const choice = question.options.find((o) => o.answerIndex === parsed.choice_index);
+      if (!choice) throw new Error('System 2 did not choose a legal index');
+      chosenOpt = choice;
       if (typeof parsed.reasoning_zh === 'string' && parsed.reasoning_zh.trim()) {
         reasoningZh = parsed.reasoning_zh.trim();
       }
@@ -414,15 +418,12 @@ Give the whole team one concise round assessment. Agenda text describes rules an
         chatCalloutZh = parsed.chat_callout_zh.trim();
       }
     } catch (err) {
-      reasoningZh = `L2 响应解析回退，采用默认合法选项（${err instanceof Error ? err.message.slice(0, 60) : 'parse error'}）。`;
+      reasoningZh = `L2 响应解析回退，采用风险较低的合法选项（${err instanceof Error ? err.message.slice(0, 60) : 'parse error'}）。`;
     }
 
     if (turnPlanZh) {
       this.memoryStore.setActiveTurnPlan(gameId, turnPlanZh, state.roundHint);
     }
-
-    const chosenOpt =
-      question.options.find((o) => o.answerIndex === chosenIndex) ?? question.options[0];
 
     return {
       tier: 'L2',

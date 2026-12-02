@@ -7,6 +7,7 @@ import type { TokenUsage } from '../types/ai.js';
 const execFileAsync = promisify(execFile);
 const MAX_HTTP_RETRIES = 2;
 const INITIAL_RETRY_DELAY_MS = 500;
+const DEEPSEEK_THINKING_MIN_TOKENS = 4096;
 
 function retryAfterMs(headers: Headers): number {
   const retryAfter = headers.get('retry-after');
@@ -74,6 +75,8 @@ export interface System2Response {
   usage: TokenUsage | null;
   model: string;
   provider: System2Provider;
+  finishReason?: string;
+  completionAttempts?: number;
 }
 
 export interface System2Client {
@@ -240,11 +243,14 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     const deepseek = this.provider === 'deepseek';
     const officialThinkingModel = deepseek && /^(?:deepseek-flash|deepseek-v4-pro)$/i.test(this.modelName);
     const reasoning = isReasoner || deepseek && !/^deepseek-chat$/i.test(this.modelName);
+    const maxTokens = deepseek && reasoning
+      ? Math.max(this.maxTokens, opts?.maxTokens ?? 0, DEEPSEEK_THINKING_MIN_TOKENS)
+      : opts?.maxTokens ?? this.maxTokens;
 
     const body: Record<string, unknown> = {
       model: this.modelName,
       messages,
-      max_tokens: deepseek && reasoning ? Math.max(this.maxTokens, opts?.maxTokens ?? 0) : opts?.maxTokens ?? this.maxTokens,
+      max_tokens: maxTokens,
     };
     if (!isReasoner && !deepseek) {
       body.temperature = this.temperature;
@@ -256,16 +262,41 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       body.response_format = { type: 'json_object' };
     }
 
-    return callOpenAiStyleEndpoint({
+    const started = performance.now();
+    const timeout = deepseek ? AbortSignal.timeout(this.timeoutMs) : undefined;
+    const signal = timeout && this.signal ? AbortSignal.any([timeout, this.signal]) : timeout ?? this.signal;
+    const request = {
       url,
       headers: { Authorization: `Bearer ${this.apiKey}` },
       body,
       timeoutMs: this.timeoutMs,
-      signal: this.signal,
+      signal,
       provider: this.provider,
       fallbackModel: this.modelName,
       onThrottle: this.onThrottle,
-    });
+    };
+    const first = await callOpenAiStyleEndpoint(request);
+    if (!deepseek || first.finishReason !== 'length' || (first.text && !opts?.jsonMode)) return first;
+
+    const retryBody: Record<string, unknown> = { ...body, max_tokens: officialThinkingModel ? maxTokens : maxTokens * 2 };
+    if (officialThinkingModel) {
+      delete retryBody.reasoning_effort;
+      retryBody.thinking = { type: 'disabled' };
+    }
+    try {
+      const retry = await callOpenAiStyleEndpoint({ ...request, body: retryBody });
+      const usage = first.usage && retry.usage ? {
+        inputTokens: first.usage.inputTokens + retry.usage.inputTokens,
+        outputTokens: first.usage.outputTokens + retry.usage.outputTokens,
+        cachedInputTokens: first.usage.cachedInputTokens === undefined || retry.usage.cachedInputTokens === undefined
+          ? undefined : first.usage.cachedInputTokens + retry.usage.cachedInputTokens,
+      } : null;
+      return { ...retry, usage, completionAttempts: 2, latencyMs: Math.round(performance.now() - started) };
+    } catch (error) {
+      this.signal?.throwIfAborted();
+      console.warn('[System2] DeepSeek truncated-response retry failed:', error instanceof Error ? error.message : String(error));
+      return { ...first, completionAttempts: 2, latencyMs: Math.round(performance.now() - started) };
+    }
   }
 }
 
@@ -375,7 +406,7 @@ async function callOpenAiStyleEndpoint(params: {
     }
     const data = (await res.json()) as {
       model?: string;
-      choices?: Array<{ message?: { content?: string | null } }>;
+      choices?: Array<{ message?: { content?: string | null }; finish_reason?: string }>;
       usage?: {
         prompt_tokens?: number;
         completion_tokens?: number;
@@ -399,6 +430,7 @@ async function callOpenAiStyleEndpoint(params: {
         : null,
       model: data.model || params.fallbackModel,
       provider: params.provider,
+      finishReason: data.choices?.[0]?.finish_reason,
     };
   }, params.onThrottle);
 }

@@ -126,6 +126,47 @@ test('one public round assessment reaches both seats and refreshes only on a new
   }
 });
 
+test('empty or invalid L2 replies avoid the first hazardous action and follow a safe L1 ranking', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    cfg.system1.confidenceThreshold = 0.72;
+    const memory = new TacticalMemoryStore(dir);
+    memory.setDeckPlaybook('g1', 'Keep safe');
+    let text = '';
+    const s2: System2Client = {
+      provider: 'deepseek', modelName: 'deepseek-flash', isConfigured: true,
+      complete: async () => ({ text, latencyMs: 1, usage: null, model: 'deepseek-flash', provider: 'deepseek' }),
+    };
+    const logger = new DecisionLogger(dir);
+    const l1 = {
+      isEnabled: true, deploymentName: 'decision',
+      evaluateChoice: async (): Promise<SystemOneResult> => ({
+        chosenAnswerIndex: 2, chosenOptionKey: 'opt_0', confidence: 0.55, riskScore: 0.5,
+        topProbability: 0.55, probabilities: { opt_0: 0.55, opt_1: 0.1, opt_2: 0.35 },
+        escalateProbability: 0, usage: null, model: 'decision', latencyMs: 1,
+      }),
+    };
+    const q = makeChoiceQuestion({ category: 'action_turn', options: [
+      { answerIndex: 2, labelEn: 'Resource (AoO)', labelZh: '资源', kind: 'action', rawTag: 'Label', opportunityAttack: true },
+      { answerIndex: 5, labelEn: 'Evade', labelZh: '闪避', kind: 'action', rawTag: 'EvadeLabel' },
+      { answerIndex: 9, labelEn: 'Fight', labelZh: '攻击', kind: 'action', rawTag: 'FightLabel' },
+      { answerIndex: 10, labelEn: 'Resign early', labelZh: '撤退', kind: 'action', rawTag: 'AbilityLabel', earlyResign: true },
+    ] });
+    const withoutL1 = new DecisionRouter(cfg, { isEnabled: false, deploymentName: '' }, s2, memory, logger);
+    const a = await withoutL1.decide('g1', 1, mockState(), q, true);
+    assert.equal(a.selectedLabelZh, '闪避');
+    assert.match(a.reasoningZh, /响应解析回退/);
+    text = '{"choice_index":100,"reasoning_zh":"not a legal choice"}';
+    const withL1 = new DecisionRouter(cfg, l1, s2, memory, logger);
+    const b = await withL1.decide('g1', 2, mockState(), q, true);
+    assert.equal(b.selectedLabelZh, '攻击');
+    assert.match(b.reasoningZh, /响应解析回退/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows without calling L1/L2', async () => {
   const dir = makeTempDir();
   try {

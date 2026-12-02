@@ -53,6 +53,7 @@ export interface FormattedOption {
     | 'auto_all'
     | 'other';
   rawTag: string;
+  opportunityAttack?: boolean;
   lethalOpportunityAttack?: boolean;
   earlyResign?: boolean;
 }
@@ -745,6 +746,7 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
   if (action) {
     const risk = attackRisk(game, inv, db, true, action);
     if (risk) {
+      option.opportunityAttack = true;
       option.lethalOpportunityAttack = risk.lethal;
       add(`${risk.lethal ? 'LETHAL AoO' : 'PROVOKES AoO'}: +${risk.damage} damage, +${risk.horror} horror${risk.uncertain ? ' (estimated)' : ''}`,
         `${risk.lethal ? '致命借机攻击' : '引发借机攻击'}：${risk.damage}伤害、${risk.horror}恐惧${risk.uncertain ? '（估算）' : ''}`);

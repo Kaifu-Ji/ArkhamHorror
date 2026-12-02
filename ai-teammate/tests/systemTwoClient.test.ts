@@ -32,7 +32,7 @@ test('DeepSeek retries a throttle, uses only final JSON, and counts native cache
     assert.equal(body.model, 'deepseek-flash');
     assert.equal(body.reasoning_effort, 'low');
     assert.equal(body.temperature, undefined);
-    assert.equal(body.max_tokens, 1600);
+    assert.equal(body.max_tokens, 4096);
     assert.deepEqual(body.response_format, { type: 'json_object' });
     return ++attempts === 1 ? new Response('rate limited', { status: 429, headers: { 'Retry-After': '1' } })
       : Response.json({
@@ -55,6 +55,39 @@ test('DeepSeek retries a throttle, uses only final JSON, and counts native cache
   assert.deepEqual((await completion).usage, { inputTokens: 80, outputTokens: 16, cachedInputTokens: 60 });
   assert.equal(attempts, 2);
   assert.equal(throttled, 1);
+});
+
+test('DeepSeek retries a length-truncated JSON reply once without thinking and bills both completions', async (t) => {
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.max_tokens, 4096);
+    if (++attempts === 1) {
+      assert.equal(body.reasoning_effort, 'low');
+      assert.equal(body.thinking, undefined);
+      return Response.json({
+        choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'not final JSON' } }],
+        usage: { prompt_tokens: 80, prompt_cache_hit_tokens: 0, completion_tokens: 4096 },
+      });
+    }
+    assert.deepEqual(body.thinking, { type: 'disabled' });
+    assert.equal(body.reasoning_effort, undefined);
+    return Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: '{"choice_index":2}' } }],
+      usage: { prompt_tokens: 80, prompt_cache_hit_tokens: 64, completion_tokens: 10 },
+    });
+  });
+  const cfg = loadConfig().system2;
+  const client = createSystem2Client({
+    ...cfg, provider: 'deepseek', reasoningEffort: 'low', maxTokens: 1600, timeoutMs: 10_000,
+    deepseek: { baseUrl: 'https://deepseek.example/v1', apiKey: 'mock-key', model: 'deepseek-flash' },
+  });
+  const result = await client.complete(messages, { jsonMode: true });
+  assert.equal(attempts, 2);
+  assert.equal(result.completionAttempts, 2);
+  assert.equal(result.finishReason, 'stop');
+  assert.equal(result.text, '{"choice_index":2}');
+  assert.deepEqual(result.usage, { inputTokens: 160, outputTokens: 4106, cachedInputTokens: 64 });
 });
 
 for (const headers of [
