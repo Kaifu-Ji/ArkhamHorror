@@ -16,6 +16,7 @@ export type SessionActivity =
 export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
 }
 
 export interface ChatMessage {
@@ -24,6 +25,7 @@ export interface ChatMessage {
   content: string;
   timestamp: string;
   mirroredToLog?: boolean;
+  fromAiPartner?: boolean;
   tier?: BrainTier;
 }
 

@@ -71,6 +71,7 @@ export interface RawInvestigator {
   physicalTrauma?: number;
   mentalTrauma?: number;
   xp?: number;
+  spentXp?: number;
   supplies?: string[];
   keys?: unknown[];
   seals?: unknown[];
@@ -217,6 +218,16 @@ export interface RawCampaignStep {
   contents?: unknown;
 }
 
+interface RawCampaign {
+  id?: string;
+  name?: string;
+  difficulty?: string;
+  step?: RawCampaignStep | null;
+  log?: unknown;
+  chaosBag?: string[];
+  resolutions?: Record<string, unknown>;
+}
+
 export interface RawScenario {
   id: string;
   name?: RawName;
@@ -253,6 +264,7 @@ export interface RawGame {
   playerOrder?: string[];
   playerCount?: number;
   scenarioSteps: number;
+  roundCount?: number;
   totalDoom?: number;
   totalClues?: number;
   encounterDeckSize?: number;
@@ -267,12 +279,12 @@ export interface RawGame {
   acts: Record<string, RawAct>;
   agendas: Record<string, RawAgenda>;
   mode?: {
-    This?: { id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown; chaosBag?: string[] };
+    This?: RawCampaign;
     That?: RawScenario;
-    These?: [{ id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown }, RawScenario];
+    These?: [RawCampaign, RawScenario];
   } | null;
   scenario?: RawScenario | null;
-  campaign?: { id?: string; name?: string; difficulty?: string; step?: RawCampaignStep | null; log?: unknown } | null;
+  campaign?: RawCampaign | null;
   question: Record<string, RawQuestion>;
   skillTest?: RawSkillTest | null;
   skillTestResults?: {

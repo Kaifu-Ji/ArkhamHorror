@@ -51,7 +51,7 @@ class AzureFoundrySystem2Client implements System2Client {
   readonly provider: System2Provider = 'azure-foundry';
   private cachedEntraToken: { token: string; expiresAt: number } | null = null;
 
-  constructor(private readonly cfg: AppConfig['system2']) {}
+  constructor(private readonly cfg: AppConfig['system2'], private readonly signal?: AbortSignal) {}
 
   get modelName(): string {
     return this.cfg.azureFoundry.deployment;
@@ -80,7 +80,7 @@ class AzureFoundrySystem2Client implements System2Client {
       '{token:accessToken,expiresOn:expires_on}',
       '-o',
       'json',
-    ]);
+    ], { signal: this.signal });
     const parsed = JSON.parse(stdout) as { token: string; expiresOn?: number };
     const expiresAt = parsed.expiresOn ? parsed.expiresOn * 1000 : Date.now() + 45 * 60_000;
     this.cachedEntraToken = { token: parsed.token, expiresAt };
@@ -137,6 +137,7 @@ class AzureFoundrySystem2Client implements System2Client {
       headers,
       body,
       timeoutMs: this.cfg.timeoutMs,
+      signal: this.signal,
       provider: this.provider,
       fallbackModel: deployment,
     });
@@ -289,6 +290,7 @@ async function callOpenAiStyleEndpoint(params: {
   headers: Record<string, string>;
   body: Record<string, unknown>;
   timeoutMs: number;
+  signal?: AbortSignal;
   provider: System2Provider;
   fallbackModel: string;
 }): Promise<System2Response> {
@@ -305,7 +307,7 @@ async function callOpenAiStyleEndpoint(params: {
         ...params.headers,
       },
       body: JSON.stringify(params.body),
-      signal: controller.signal,
+      signal: params.signal ? AbortSignal.any([controller.signal, params.signal]) : controller.signal,
     });
     const latencyMs = Math.round(performance.now() - t0);
     if (!res.ok) {
@@ -315,7 +317,11 @@ async function callOpenAiStyleEndpoint(params: {
     const data = (await res.json()) as {
       model?: string;
       choices?: Array<{ message?: { content?: string | null } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
     };
     const text = data.choices?.[0]?.message?.content?.trim() ?? '';
     return {
@@ -325,6 +331,7 @@ async function callOpenAiStyleEndpoint(params: {
         ? {
             inputTokens: data.usage.prompt_tokens ?? 0,
             outputTokens: data.usage.completion_tokens ?? 0,
+            cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens,
           }
         : null,
       model: data.model || params.fallbackModel,
@@ -335,7 +342,7 @@ async function callOpenAiStyleEndpoint(params: {
   }
 }
 
-export function createSystem2Client(cfg: AppConfig['system2']): System2Client {
+export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal): System2Client {
   switch (cfg.provider) {
     case 'deepseek':
       return new OpenAiCompatibleSystem2Client(
@@ -361,6 +368,6 @@ export function createSystem2Client(cfg: AppConfig['system2']): System2Client {
       );
     case 'azure-foundry':
     default:
-      return new AzureFoundrySystem2Client(cfg);
+      return new AzureFoundrySystem2Client(cfg, signal);
   }
 }

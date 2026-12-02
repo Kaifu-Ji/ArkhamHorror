@@ -50,7 +50,7 @@ export interface DecisionRouterHooks {
 export class DecisionRouter {
   constructor(
     private readonly config: AppConfig,
-    private readonly system1: SystemOneClient,
+    private readonly system1: Pick<SystemOneClient, 'isEnabled' | 'deploymentName' | 'evaluateChoice'>,
     private readonly system2: System2Client,
     private readonly memoryStore: TacticalMemoryStore,
     private readonly decisionLogger: DecisionLogger,
@@ -162,39 +162,15 @@ export class DecisionRouter {
     // Tier 1: System 1 (Microsoft-Decision-1.1) with calibrated confidence + noul + risk gate
     if (this.system1.isEnabled) {
       hooks?.onActivityChange?.('thinking_l1');
+      let s1: SystemOneResult;
+      const memCompact = this.memoryStore.formatForPrompt(gameId, true);
       try {
-        const memCompact = this.memoryStore.formatForPrompt(gameId, true);
-        const s1 = await this.system1.evaluateChoice({
+        s1 = await this.system1.evaluateChoice({
           compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
           tacticalMemoryCompact: memCompact,
           promptEn: question.promptEn,
           options: question.options,
         });
-
-        const escalationReason = this.checkSystem1Escalation(s1);
-        if (!escalationReason) {
-          const chosen =
-            question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex) ?? question.options[0];
-          const outcome: BrainDecisionOutcome = {
-            tier: 'L1',
-            answerPayload: question.buildAnswer(chosen.answerIndex),
-            selectedLabelZh: chosen.labelZh,
-            reasoningZh: `L1 快速决策（置信度 ${Math.round(s1.confidence * 100)}%，风险 ${s1.riskScore.toFixed(1)}/4）：选择「${chosen.labelZh}」。`,
-            confidence: s1.confidence,
-            escalationReason: null,
-            latencyMs: s1.latencyMs,
-            usage: s1.usage,
-            model: s1.model,
-          };
-          this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
-          return outcome;
-        }
-
-        // Low confidence / high risk / noul escalation -> Tier 2!
-        hooks?.onActivityChange?.('planning_l2');
-        const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason, s1);
-        this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
-        return outcome;
       } catch (err) {
         const reason = `L1_error_fallback: ${err instanceof Error ? err.message.slice(0, 100) : String(err)}`;
         hooks?.onActivityChange?.('planning_l2');
@@ -202,6 +178,30 @@ export class DecisionRouter {
         this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
         return outcome;
       }
+
+      const escalationReason = this.checkSystem1Escalation(s1);
+      if (!escalationReason) {
+        const chosen =
+          question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex) ?? question.options[0];
+        const outcome: BrainDecisionOutcome = {
+          tier: 'L1',
+          answerPayload: question.buildAnswer(chosen.answerIndex),
+          selectedLabelZh: chosen.labelZh,
+          reasoningZh: `L1 快速决策（置信度 ${Math.round(s1.confidence * 100)}%，风险 ${s1.riskScore.toFixed(1)}/4）：选择「${chosen.labelZh}」。`,
+          confidence: s1.confidence,
+          escalationReason: null,
+          latencyMs: s1.latencyMs,
+          usage: s1.usage,
+          model: s1.model,
+        };
+        this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+        return outcome;
+      }
+
+      hooks?.onActivityChange?.('planning_l2');
+      const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason, s1);
+      this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+      return outcome;
     }
 
     // System 1 disabled -> direct L2
@@ -225,7 +225,6 @@ export class DecisionRouter {
     if (question.category === 'mulligan') return 'opening_mulligan_planning';
     if (question.category === 'story_read' && question.options.length > 1) return 'scenario_branch_decision';
     if (question.category === 'encounter_choice') return 'encounter_treachery_choice';
-    if (state.isCrisis) return `crisis_state(${state.crisisReasons.slice(0, 2).join('; ')})`;
 
     // Start-of-turn 3-action planning via L2 once per turn!
     const mem = this.memoryStore.getOrCreate(gameId);
@@ -235,6 +234,10 @@ export class DecisionRouter {
       mem.activeTurnPlanRound !== state.roundHint
     ) {
       return 'start_of_turn_3_action_planning';
+    }
+
+    if (state.isCrisis && (question.category === 'action_turn' || question.category === 'damage_horror')) {
+      return `crisis_state(${state.crisisReasons.slice(0, 2).join('; ')})`;
     }
 
     // Routine micro-decisions eligible for L1:

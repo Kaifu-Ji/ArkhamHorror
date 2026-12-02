@@ -214,6 +214,13 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     await router.decide('g1', 13, state, q, true);
     assert.equal(l1Prompt, state.compactStateForL1, 'disabled coach leaves the L1 prompt unchanged');
     assert.doesNotMatch(l2Prompt, /Contextual Coach Advice/);
+
+    nextS1 = { ...nextS1, confidence: 0.94 };
+    const crisis = { ...state, isCrisis: true, crisisReasons: ['Roland Banks low vitals'] };
+    const routine = await router.decide('g1', 14, crisis, makeChoiceQuestion(), true);
+    assert.equal(routine.tier, 'L1', 'low vitals do not bypass L1 for all routine prompts');
+    const highStakes = await router.decide('g1', 15, crisis, q, true);
+    assert.match(highStakes.escalationReason ?? '', /^crisis_state/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

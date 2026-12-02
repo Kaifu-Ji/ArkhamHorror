@@ -112,6 +112,8 @@ const COACH_RULES: readonly CoachRule[] = [
       const sequence = barrier?.sequence;
       const side = Array.isArray(sequence) ? sequence[1] : sequence && ('contents' in sequence ? sequence.contents[1] : sequence.side);
       if (side !== 'A' || Object.values(game.enemies).some((enemy) => normalizeCardCode(enemy.cardCode) === '01116')) return null;
+      const required = 3 * (game.playerCount ?? Object.keys(game.investigators).length);
+      const objective = `The Barrier advances only at round end: investigators in the Hallway must hold ${required} clues total (3 per player). If short, collect clues in the Attic or Cellar and return; do not wait in the Hallway.`;
 
       const teamAssets = Object.values(game.investigators).filter(isInPlay).flatMap((investigator) =>
         (investigator.assets ?? []).flatMap((id) => {
@@ -128,9 +130,36 @@ const COACH_RULES: readonly CoachRule[] = [
         return (asset.slots?.includes('AllySlot') || /\bAlly\b/i.test(card?.traits ?? '')) &&
           sanity > tokenCount(asset.tokens, 'Horror');
       });
-      if (hasWeapon && hasSoakAlly) return null;
+      if (hasWeapon && hasSoakAlly) return objective;
       const setup = hasWeapon ? 'an ally with horror soak' : hasSoakAlly ? 'a damage-dealing weapon' : 'a damage-dealing weapon and an ally with horror soak';
-      return `The Barrier (Act 2) brings out the Ghoul Priest. If safe and affordable, get ${setup} in play before advancing.`;
+      return `${objective} The Barrier (Act 2) brings out the Ghoul Priest. If safe and affordable, get ${setup} in play before advancing.`;
+    },
+  },
+  {
+    id: 'gathering-defeat-ghoul-priest',
+    categories: ['action_turn', 'skill_commit'],
+    advice({ game, scenarioCode }) {
+      if (scenarioCode !== '01104' || !Object.values(game.enemies).some((e) =>
+        normalizeCardCode(e.cardCode) === '01116' && !e.defeated)) return null;
+      return 'Defeating the Ghoul Priest is the objective. The fighter should engage it off the cluever and use +damage attacks; the cluever can recruit Lita or commit combat icons instead of taking low-odds basic attacks.';
+    },
+  },
+  {
+    id: 'midnight-masks-cultist-clock',
+    categories: ['action_turn'],
+    advice({ scenarioCode, ownActionWindow }) {
+      return scenarioCode === '01120' && ownActionWindow
+        ? 'Gather clues early. Spend an action and 2 clues per player as a group to draw a cultist. Pursue each cultist by its printed parley or combat condition; prioritize reachable targets. Check doom against the remaining turn budget and resign before the final agenda if no more cultists are safely reachable.'
+        : null;
+    },
+  },
+  {
+    id: 'devourer-below-ritual-clock',
+    categories: ['action_turn'],
+    advice({ scenarioCode, ownActionWindow }) {
+      return scenarioCode === '01142' && ownActionWindow
+        ? 'Rush 3 clues per player in Arkham Woods to open the Ritual Site. Save actions, clues and skill commits for disrupting the ritual at the site; the fighter clears enemies off the cluever. If the Ancient One is already in play, switch to coordinated high-damage attacks instead of collecting idle clues.'
+        : null;
     },
   },
   {

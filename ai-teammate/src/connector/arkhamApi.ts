@@ -1,4 +1,4 @@
-import type { AnswerPayload, RawGame } from '../types/arkham.js';
+import type { AnswerPayload, ArkhamDBDecklist, RawGame } from '../types/arkham.js';
 
 export interface FetchGameResponse {
   playerId: string;
@@ -15,6 +15,7 @@ export class ArkhamApiClient {
     private readonly botUsername: string,
     private readonly botEmail: string,
     private readonly botPassword: string,
+    private readonly signal?: AbortSignal,
   ) {}
 
   getToken(): string | null {
@@ -35,6 +36,7 @@ export class ArkhamApiClient {
     // 1. Try existing bot account login first
     const loginRes = await fetch(`${this.baseUrl}/api/v1/authenticate`, {
       method: 'POST',
+      signal: this.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: this.botEmail, password: this.botPassword }),
     });
@@ -50,6 +52,7 @@ export class ArkhamApiClient {
     // 2. Otherwise register the dedicated local bot account
     const regRes = await fetch(`${this.baseUrl}/api/v1/register`, {
       method: 'POST',
+      signal: this.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         username: this.botUsername,
@@ -80,13 +83,37 @@ export class ArkhamApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    let res = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
+    const request = { signal: this.signal, ...init, headers };
+    let res = await fetch(`${this.baseUrl}${path}`, request);
     if (res.status === 401) {
       const freshToken = await this.ensureAuthenticated(true);
       headers.set('Authorization', `Token ${freshToken}`);
-      res = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
+      res = await fetch(`${this.baseUrl}${path}`, request);
     }
     return res;
+  }
+
+  async createCampaign(difficulty: 'Standard' | 'Hard', name: string): Promise<string> {
+    const res = await this.authRequest('/api/v1/arkham/games', {
+      method: 'POST',
+      body: JSON.stringify({
+        deckIds: [null], playerCount: 2, campaignId: '01', scenarioId: null,
+        difficulty, campaignName: name, multiplayerVariant: 'WithFriends',
+        includeTarotReadings: false, options: [], achievementsEnabled: false, allowSpectators: true,
+      }),
+    });
+    if (!res.ok) throw new Error(`Create campaign failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
+    const game = await res.json() as { id?: string };
+    if (!game.id) throw new Error('Create campaign response has no game ID');
+    return game.id;
+  }
+
+  async upgradeDeck(gameId: string, investigatorId: string, deckList?: ArkhamDBDecklist): Promise<void> {
+    const res = await this.authRequest(`/api/v1/arkham/games/${gameId}/decks`, {
+      method: 'PUT',
+      body: JSON.stringify({ investigatorId, deckList }),
+    });
+    if (!res.ok) throw new Error(`Upgrade deck failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }
 
   async joinGame(gameId: string): Promise<RawGame> {

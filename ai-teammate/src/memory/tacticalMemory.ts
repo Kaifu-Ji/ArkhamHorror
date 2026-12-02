@@ -160,7 +160,7 @@ export class TacticalMemoryStore {
     gameId: string,
     role: ChatMessage['role'],
     content: string,
-    extras: Partial<Pick<ChatMessage, 'mirroredToLog' | 'tier'>> = {},
+    extras: Partial<Pick<ChatMessage, 'mirroredToLog' | 'tier' | 'fromAiPartner'>> = {},
   ): ChatMessage {
     const mem = this.getOrCreate(gameId);
     const msg: ChatMessage = {
@@ -238,6 +238,12 @@ export class TacticalMemoryStore {
         .map((m) => `${m.role === 'user' ? '队友' : m.role === 'assistant' ? '我(AI)' : '系统'}：${m.content}`)
         .join('\n');
       parts.push(`【近期对话】\n${recentChat}`);
+    }
+    if (compact) {
+      const partnerUpdates = mem.chatHistory.filter((message) => message.fromAiPartner).slice(-2);
+      if (partnerUpdates.length) {
+        parts.push(`【AI 队友动态】\n${partnerUpdates.map((message) => message.content.slice(0, 180)).join('\n')}`);
+      }
     }
 
     return parts.join('\n');

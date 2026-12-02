@@ -42,6 +42,20 @@ docker compose --env-file .env -f docker-compose.local-ai.yml ps
 
 规则 API 和 WebSocket 通过同源 `/api/`，AI 请求和流式响应通过 `/ai-api/`，不必在 iPad 上单独配置地址。可先打开 `/health` 和 `/ai-api/health` 检查两个服务是否响应；AI 健康检查成功不代表模型密钥已验证。普通 HTTP 仅供可信局域网使用，不要把该端口转发到公网。
 
+## 双 AI 战役实测
+
+在本机网页版和两个 Azure Foundry 部署都已配置后运行：
+
+```powershell
+npm --prefix ai-teammate ci
+$env:ARKHAM_BACKEND_URL = 'http://localhost:3080'
+npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stats
+```
+
+每次运行创建两个独立的本地测试账号和一局可观战的《狂热者之夜》战役；账号和牌局都保留在数据库中。该命令默认最多提交 1200 次答案、运行 30 分钟，可用 `--max-steps` 和 `--max-seconds` 降低上限。`--difficulty Hard` 可跑困难难度。若 Compose 容器使用默认名称，`--docker-stats` 同时采样网页和数据库的 CPU、内存。逐步记录和汇总 JSON 默认保存在 git 忽略的 `ai-teammate/data/dual-ai-*`，也可用 `--output-dir` 指定。单次试跑不代表通关率。
+
+罗兰和黛西按各自预设路线用可用 XP 换牌，升级不调用模型；签名牌和弱点不进入替换表，战役剧情牌仍由引擎保管。
+
 ## 停止与保留数据
 
 ```powershell

@@ -47,7 +47,7 @@ interface SystemOneApiResponse {
 export class SystemOneClient {
   private cachedEntraToken: { token: string; expiresAt: number } | null = null;
 
-  constructor(private readonly cfg: AppConfig['system1']) {}
+  constructor(private readonly cfg: AppConfig['system1'], private readonly signal?: AbortSignal) {}
 
   get isEnabled(): boolean {
     return Boolean(this.cfg.enabled && this.cfg.endpoint && this.cfg.deployment);
@@ -79,7 +79,7 @@ export class SystemOneClient {
       '{token:accessToken,expiresOn:expires_on}',
       '-o',
       'json',
-    ]);
+    ], { signal: this.signal });
     const parsed = JSON.parse(stdout) as { token: string; expiresOn?: number };
     const expiresAt = parsed.expiresOn ? parsed.expiresOn * 1000 : Date.now() + 45 * 60_000;
     this.cachedEntraToken = { token: parsed.token, expiresAt };
@@ -161,7 +161,7 @@ export class SystemOneClient {
           ...authHeaders,
         },
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: this.signal ? AbortSignal.any([controller.signal, this.signal]) : controller.signal,
       });
 
       const latencyMs = Math.round(performance.now() - t0);

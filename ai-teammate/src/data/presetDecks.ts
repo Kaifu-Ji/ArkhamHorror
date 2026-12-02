@@ -10,6 +10,7 @@ export interface PresetDeck {
   roleLabelZh: string;
   summaryZh: string;
   decklist: ArkhamDBDecklist;
+  upgrades?: readonly (readonly [from: string, to: string, xp: number])[];
 }
 
 export const PRESET_DECKS: PresetDeck[] = [
@@ -21,6 +22,10 @@ export const PRESET_DECKS: PresetDeck[] = [
     role: 'fighter',
     roleLabelZh: '主力战斗 / 副线索',
     summaryZh: '大砍刀 + .45手枪 + 巡警 + 推理/放大镜，保护队友清怪并顺手拿线索（经典双人搭档首选）。',
+    upgrades: [
+      ['01018', '01028', 2], // Beat Cop (2)
+      ['01025', '02299', 2], // Vicious Blow (2)
+    ],
     decklist: {
       id: 'ai-preset-roland-01001',
       name: 'AI 队友：罗兰·班克斯（经典战斗/副线索）',
@@ -60,6 +65,11 @@ export const PRESET_DECKS: PresetDeck[] = [
     role: 'cluever',
     roleLabelZh: '核心线索手',
     summaryZh: '米兰博士 + 放大镜 + 智慧古籍 + 推理 + 守护结界，高速扫线索并提供抽滤与抗遭遇支援。',
+    upgrades: [
+      ['01039', '02150', 2], // Deduction (2)
+      ['01030', '01040', 1], // Magnifying Glass (1)
+      ['01035', '02108', 1], // Pathfinder (1) for Medical Texts
+    ],
     decklist: {
       id: 'ai-preset-daisy-01002',
       name: 'AI 队友：黛西·沃克（经典高速线索手）',
