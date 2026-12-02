@@ -182,7 +182,7 @@ function integerFlag(name: string, value: string, max: number) {
 async function main() {
   const { values } = parseArgs({ options: {
     difficulty: { type: 'string', default: 'Standard' },
-    'max-seconds': { type: 'string', default: '1800' },
+    'max-seconds': { type: 'string' },
     'max-steps': { type: 'string', default: '1200' },
     'output-dir': { type: 'string' },
     'seat-1': { type: 'string', default: DUAL_AI_PRESET_IDS[0] },
@@ -218,7 +218,7 @@ async function main() {
   });
   if (presets[0].investigatorCode === presets[1].investigatorCode) throw new Error('Dual-AI seats require different investigators');
   if (difficulty !== 'Standard' && difficulty !== 'Hard') throw new Error('--difficulty must be Standard or Hard');
-  const seconds = prior?.seconds ?? integerFlag('max-seconds', values['max-seconds'], 3600);
+  const seconds = values['max-seconds'] ? integerFlag('max-seconds', values['max-seconds'], 7200) : prior?.seconds ?? 1800;
   const maxSteps = prior?.maxSteps ?? integerFlag('max-steps', values['max-steps'], 2000);
   const backend = prior?.backend ?? (process.env.ARKHAM_BACKEND_URL || 'http://localhost:3080');
   const base = new URL(backend);
@@ -256,6 +256,7 @@ async function main() {
     seats: presets.map((preset) => ({ deck: preset.decklist, xpSpent: 0 })),
     dockerStats: values['docker-stats'], visits: [],
   };
+  cp.seconds = seconds;
   writeCheckpoint(checkpointFile, cp);
   const priorActiveMs = cp.activeMs;
   const eventFile = path.join(dir, 'events.jsonl');
