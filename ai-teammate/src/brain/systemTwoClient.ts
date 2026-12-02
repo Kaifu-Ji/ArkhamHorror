@@ -217,6 +217,8 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     private readonly maxTokens: number,
     private readonly temperature: number,
     private readonly signal?: AbortSignal,
+    private readonly onThrottle?: () => void,
+    private readonly reasoningEffort?: string,
   ) {}
 
   get isConfigured(): boolean {
@@ -235,14 +237,20 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       ? this.baseUrl
       : `${this.baseUrl}/chat/completions`;
     const isReasoner = /reasoner|r1/i.test(this.modelName);
+    const deepseek = this.provider === 'deepseek';
+    const officialThinkingModel = deepseek && /^(?:deepseek-flash|deepseek-v4-pro)$/i.test(this.modelName);
+    const reasoning = isReasoner || deepseek && !/^deepseek-chat$/i.test(this.modelName);
 
     const body: Record<string, unknown> = {
       model: this.modelName,
       messages,
-      max_tokens: opts?.maxTokens ?? this.maxTokens,
+      max_tokens: deepseek && reasoning ? Math.max(this.maxTokens, opts?.maxTokens ?? 0) : opts?.maxTokens ?? this.maxTokens,
     };
-    if (!isReasoner) {
+    if (!isReasoner && !deepseek) {
       body.temperature = this.temperature;
+    }
+    if (officialThinkingModel && this.reasoningEffort && /^(minimal|low|medium|high|xhigh|max|ultra)$/.test(this.reasoningEffort)) {
+      body.reasoning_effort = this.reasoningEffort;
     }
     if (opts?.jsonMode) {
       body.response_format = { type: 'json_object' };
@@ -256,6 +264,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       signal: this.signal,
       provider: this.provider,
       fallbackModel: this.modelName,
+      onThrottle: this.onThrottle,
     });
   }
 }
@@ -370,11 +379,13 @@ async function callOpenAiStyleEndpoint(params: {
       usage?: {
         prompt_tokens?: number;
         completion_tokens?: number;
+        prompt_cache_hit_tokens?: number;
         prompt_tokens_details?: { cached_tokens?: number };
         input_tokens_details?: { cached_tokens?: number };
       };
     };
-    const text = data.choices?.[0]?.message?.content?.trim() ?? '';
+    const content = data.choices?.[0]?.message?.content?.trim() ?? '';
+    const text = params.provider === 'deepseek' ? content.replace(/^<think>[\s\S]*?<\/think>\s*/i, '') : content;
     return {
       text,
       latencyMs,
@@ -382,7 +393,8 @@ async function callOpenAiStyleEndpoint(params: {
         ? {
             inputTokens: data.usage.prompt_tokens ?? 0,
             outputTokens: data.usage.completion_tokens ?? 0,
-            cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.input_tokens_details?.cached_tokens,
+            cachedInputTokens: (params.provider === 'deepseek' ? data.usage.prompt_cache_hit_tokens : undefined)
+              ?? data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.input_tokens_details?.cached_tokens,
           }
         : null,
       model: data.model || params.fallbackModel,
@@ -403,6 +415,8 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
         cfg.maxTokens,
         cfg.temperature,
         signal,
+        onThrottle,
+        cfg.reasoningEffort,
       );
     case 'gemini':
       return new GeminiSystem2Client(cfg, signal);

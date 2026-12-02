@@ -10,7 +10,7 @@ import type {
   RawPaymentAmountChoice,
   RawQuestion,
 } from '../types/arkham.js';
-import { CardDb, cleanCardText, type CardEntry } from '../data/cardDb.js';
+import { CardDb, cleanCardText, normalizeCardCode, type CardEntry } from '../data/cardDb.js';
 import { tokenCount } from './tokens.js';
 import { attackRisk, baseActionOdds, investigatorLocationId, testOdds, unwrapCardContents } from './tacticalSignals.js';
 
@@ -54,6 +54,7 @@ export interface FormattedOption {
     | 'other';
   rawTag: string;
   lethalOpportunityAttack?: boolean;
+  earlyResign?: boolean;
 }
 
 export interface FormattedChoiceQuestion {
@@ -701,9 +702,23 @@ function describeTarget(
   }
 }
 
-function provokingAction(msg: RawMessage, investigatorId: string): string | undefined {
+const exemptAction = /^(fight|evade|parley|resign)$/i;
+
+function eventDesignator(msg: RawMessage, game: RawGame, db: CardDb) {
+  const target = msg.target;
+  const code = typeof target?.contents === 'string'
+    ? target.tag === 'CardIdTarget' ? findCardCodeById(game, target.contents)
+      : target.tag === 'CardCodeTarget' ? target.contents : null
+    : null;
+  const card = db.getCardEn(code);
+  if (card?.type_code !== 'event') return undefined;
+  return /^\s*<(b|strong)>\s*(Fight|Evade|Parley|Resign)(?:\.\s*<\/\1>|<\/\1>\s*\.)/i
+    .exec(card.real_text || card.text || '')?.[2];
+}
+
+function provokingAction(msg: RawMessage, investigatorId: string, designator?: string): string | undefined {
   const actions = extractAbilityActions(msg.ability?.type?.actions, 'en').map((a) => a.toLowerCase());
-  if (msg.ability?.type?.tag === 'ActionAbility' && !actions.some((a) => /^(fight|evade|parley|resign)$/.test(a))) {
+  if (msg.ability?.type?.tag === 'ActionAbility' && !actions.some((a) => exemptAction.test(a))) {
     return actions[0] ?? 'ability';
   }
   for (const m of msg.messages ?? []) {
@@ -715,7 +730,7 @@ function provokingAction(msg: RawMessage, investigatorId: string): string | unde
     if (m.tag === 'TakeResources' && data[3] === true) return 'resource';
     if (m.tag === 'DrawCards' && data[1]?.cardDrawAction === true) return 'draw';
     if (m.tag === 'MoveAction' && data[3] === true) return 'move';
-    if (['InitiatePlayCard', 'InitiatePlayCardWithWindows'].includes(String(m.tag)) && data[5] === true) return 'play';
+    if (['InitiatePlayCard', 'InitiatePlayCardWithWindows'].includes(String(m.tag)) && data[5] === true && !designator) return 'play';
   }
   return undefined;
 }
@@ -725,7 +740,8 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
     option.labelEn += ` [${en}]`;
     option.labelZh += ` [${zh}]`;
   };
-  const action = provokingAction(msg, inv.id);
+  const designator = eventDesignator(msg, game, db);
+  const action = provokingAction(msg, inv.id, designator);
   if (action) {
     const risk = attackRisk(game, inv, db, true, action);
     if (risk) {
@@ -735,6 +751,11 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
     }
   }
   const actions = extractAbilityActions(msg.ability?.type?.actions, 'en').map((a) => a.toLowerCase());
+  if ((actions.includes('resign') || designator?.toLowerCase() === 'resign') && Object.keys(game.acts).length) {
+    option.earlyResign = true;
+    add('EARLY RESIGN: ends your contribution before Act completion and may lose the scenario or campaign; prefer progress unless defeat is unavoidable or the clock is effectively out',
+      '提前撤退：在场景目标完成前退出，可能导致剧本或战役败北；除非无法避免败退或时间已耗尽，否则优先推进');
+  }
   const fight = /^FightLabel/.test(msg.tag);
   const evade = /^EvadeLabel/.test(msg.tag);
   const locId = msg.target?.tag === 'LocationTarget' && typeof msg.target.contents === 'string'
@@ -1075,10 +1096,12 @@ function formatMessageOption(
                 : '[能力]';
       const cardEn = srcInfo?.nameEn ?? 'Ability';
       const cardZh = srcInfo?.nameZh ?? '能力';
+      const activeAct = (ab?.source?.tag === 'ActSource' || ab?.cardCode && Object.values(game.acts).some((act) =>
+        normalizeCardCode(act.id) === normalizeCardCode(ab.cardCode))) && !abTypeTag.includes('Forced');
       return {
         answerIndex,
-        labelEn: `${prefixEn} ${cardEn}${costEn ? ` (${costEn})` : ''}${tipEn ? `: ${tipEn}` : ''}`,
-        labelZh: `${prefixZh} ${cardZh}${costZh ? `(${costZh})` : ''}${tipZh ? `：${tipZh}` : ''}`,
+        labelEn: `${prefixEn} ${cardEn}${costEn ? ` (${costEn})` : ''}${tipEn ? `: ${tipEn}` : ''}${activeAct ? ' [ACT ABILITY: engine offers it now]' : ''}`,
+        labelZh: `${prefixZh} ${cardZh}${costZh ? `(${costZh})` : ''}${tipZh ? `：${tipZh}` : ''}${activeAct ? ' [当前场景能力可选]' : ''}`,
         detailEn: srcInfo?.textEn || undefined,
         kind: isFastOrReaction ? 'fast_or_reaction' : 'action',
         rawTag: msg.tag,

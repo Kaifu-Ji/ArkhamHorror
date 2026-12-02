@@ -219,6 +219,20 @@ export class TacticalMemoryStore {
     return entry;
   }
 
+  setRoundAssessment(gameId: string, assessment: NonNullable<TacticalMemory['roundAssessment']>) {
+    const mem = this.getOrCreate(gameId);
+    mem.roundAssessment = assessment;
+    this.save(mem);
+  }
+
+  formatRoundPriority(gameId: string, boardKey: string | undefined): string {
+    if (!boardKey) return '';
+    const assessment = this.getOrCreate(gameId).roundAssessment;
+    const plan = assessment?.boardKey === boardKey ? assessment.priority : undefined;
+    return plan ? `Round priorities (use current facts if they changed): ${plan.situationBrief}\n` +
+      plan.priorities.map((goal, i) => `P${i + 1}: ${goal}`).join('\n') + `\nResign policy: ${plan.resignPolicy}` : '';
+  }
+
   formatForPrompt(gameId: string, compact = false): string {
     const mem = this.getOrCreate(gameId);
     const activeAgreements = mem.agreements.filter((a) => a.active);

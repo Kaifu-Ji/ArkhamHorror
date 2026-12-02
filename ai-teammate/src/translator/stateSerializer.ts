@@ -11,7 +11,7 @@ import { CardDb, normalizeCardCode } from '../data/cardDb.js';
 import { selectRelevantKeywords, type KeywordRule } from '../data/knowledge.js';
 import { collectCoachHints, type CoachHint } from '../brain/coachRules.js';
 import { toTokenRecord, tokenCount } from './tokens.js';
-import { investigatorLocationId, tacticalHighlights, testOdds, totalBoardDoom, unwrapCardContents } from './tacticalSignals.js';
+import { attackRisk, investigatorLocationId, isInPlay, isLiveEnemy, tacticalHighlights, testOdds, totalBoardDoom, unwrapCardContents } from './tacticalSignals.js';
 import { deckAwareness } from './deckAwareness.js';
 import { presetForDeck } from '../data/presetDecks.js';
 
@@ -46,6 +46,7 @@ export interface SerializedGameState {
   crisisReasons: string[];
   isStartOfAiTurn: boolean;
   roundHint: number;
+  assessment?: { key: string; boardKey: string; facts: string; investigation: boolean };
 }
 
 const PHASE_ZH: Record<string, string> = {
@@ -213,6 +214,15 @@ function formatLogPartEn(part: unknown, db: CardDb): string {
   }
 }
 
+function gameValue(value: unknown, playerCount: number): number | undefined {
+  if (!value || typeof value !== 'object' || !('tag' in value) || !('contents' in value)) return;
+  const n = value.contents;
+  if (typeof n === 'number' && value.tag === 'Static') return n;
+  if (typeof n === 'number' && value.tag === 'PerPlayer') return n * playerCount;
+  if (Array.isArray(n) && value.tag === 'StaticWithPerPlayer') return n[0] + n[1] * playerCount;
+  if (Array.isArray(n) && value.tag === 'ByPlayerCount') return n[playerCount - 1];
+}
+
 export function serializeGameState(
   game: RawGame,
   aiPlayerId: string,
@@ -265,35 +275,42 @@ export function serializeGameState(
     `Global Clock: Total Doom=${totalBoardDoom(game)} | Investigator Total Clues=${game.totalClues ?? 0} | Encounter Deck Remaining=${game.encounterDeckSize ?? '?'}`,
   );
 
+  const roster = Object.values(game.investigators);
+  const playerCount = game.playerCount ?? (game.playerOrder?.length || roster.length);
+  const doom = totalBoardDoom(game);
+  const agendaClock: string[] = [];
   // Agendas & Acts (current face-up cards ONLY — never future stack contents!)
   for (const ag of Object.values(game.agendas ?? {})) {
     trackCard(ag.id);
     const agCard = db.getCardEn(ag.id);
     const agName = db.getCardNameEn(ag.id, ag.id);
     const agDoom = tokenCount(ag.tokens, 'Doom') || ag.doom || 0;
-    const thresh = ag.modifiedDoomThreshold ?? ag.printedDoomThreshold ?? agCard?.doom ?? null;
-    const agText = db.getCardTextEn(ag.id, Boolean(ag.flipped));
+    const thresh = ag.modifiedDoomThreshold ?? gameValue(ag.doomThreshold, playerCount) ?? ag.printedDoomThreshold ?? agCard?.doom ?? null;
+    const step = ag.sequence?.agendaSequenceStep ?? ag.sequence?.step ?? '?';
+    const side = ag.sequence?.agendaSequenceSide ?? ag.sequence?.side ?? 'A';
+    const agText = db.getCardTextEn(ag.id, ag.flipped || side === 'B');
     corpusParts.push(agText);
-    lines.push(
-      `Agenda: ${agName} (card doom ${agDoom}, total doom ${totalBoardDoom(game)} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - totalBoardDoom(game))} Mythos check(s) until threshold at +1 doom/round, absent other changes`})${agText ? ` — ${agText}` : ''}`,
-    );
-    if (thresh !== null && totalBoardDoom(game) >= thresh - 1) {
-      crisisReasons.push(`Agenda about to advance (Doom ${totalBoardDoom(game)}/${thresh})`);
+    const clock = `Agenda ${step}${side}: ${agName} (card doom ${agDoom}, total doom ${doom} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - doom)} Mythos check(s) until threshold at +1 doom/round, absent other changes`})`;
+    agendaClock.push(clock);
+    lines.push(clock);
+    if (agText) lines.push(`Agenda card text (rules/conditions, not a record of what has happened): ${agText}`);
+    if (thresh !== null && doom >= thresh - 1) {
+      crisisReasons.push(`Agenda about to advance (Doom ${doom}/${thresh})`);
     }
   }
 
   const actObjectives: string[] = [];
-  const roster = Object.values(game.investigators);
-  const playerCount = game.playerCount ?? (game.playerOrder?.length || roster.length);
-  const spenders = roster.filter((i) => !i.defeated && !i.resigned && !i.eliminated && !i.cannotSpendClues?.length);
+  const spenders = roster.filter((i) => isInPlay(i) && !i.cannotSpendClues?.length);
   for (const act of Object.values(game.acts ?? {})) {
     trackCard(act.id);
     const actName = db.getCardNameEn(act.id, act.id);
     const actCard = db.getCardEn(act.id);
     const actClues = tokenCount(act.tokens, 'Clue');
-    const actText = db.getCardTextEn(act.id, false);
+    const sequence = act.sequence && 'contents' in act.sequence ? act.sequence.contents : act.sequence;
+    const [step, side] = Array.isArray(sequence) ? sequence : [sequence?.number ?? '?', sequence?.side ?? 'A'];
+    const actText = db.getCardTextEn(act.id, side === 'B');
     corpusParts.push(actText);
-    const side = Array.isArray(act.sequence) ? act.sequence[1] : act.sequence && ('contents' in act.sequence ? act.sequence.contents[1] : act.sequence.side);
+    const position = `Act ${step}${side}: ${actName}`;
     let clueObjective = '';
     if (side !== 'B') {
       const cost = act.advanceCost;
@@ -301,13 +318,8 @@ export function serializeGameState(
       const value = costParts[0];
       let required = !cost && typeof actCard?.clues === 'number' && actCard.clues > 0
         ? actCard.clues * (actCard.clues_fixed ? 1 : playerCount) : undefined;
-      if (cost && ['ClueCost', 'GroupClueCost', 'SameLocationGroupClueCost'].includes(cost.tag) &&
-          value && typeof value === 'object' && 'tag' in value && 'contents' in value) {
-        const n = value.contents;
-        if (typeof n === 'number' && value.tag === 'Static') required = n;
-        if (typeof n === 'number' && value.tag === 'PerPlayer') required = n * playerCount;
-        if (Array.isArray(n) && value.tag === 'StaticWithPerPlayer') required = n[0] + n[1] * playerCount;
-        if (Array.isArray(n) && value.tag === 'ByPlayerCount') required = n[playerCount - 1];
+      if (cost && ['ClueCost', 'GroupClueCost', 'SameLocationGroupClueCost'].includes(cost.tag)) {
+        required = gameValue(value, playerCount);
       }
       if (typeof required === 'number' && Number.isFinite(required) && playerCount > 0) {
         const matcher = costParts[1];
@@ -332,11 +344,23 @@ export function serializeGameState(
           : eligible.reduce((sum, i) => sum + tokenCount(i.tokens, 'Clue'), 0);
         const deficit = Math.max(0, required - spendable);
         clueObjective = `team spendable clues ${spendable} / required ${required} (need ${deficit} more)${title ? ` at ${title}` : ''}${deficit > 0 ? ' — NOT sufficient to advance yet' : '; verify printed timing, location and other restrictions'}`;
-        actObjectives.push(`Act: ${actName} — ${clueObjective}`);
       }
     }
+    const abilities = actText.split(/\n+/).filter((line) => /^\s*\[(Action|Fast|Reaction)\]/i.test(line));
+    const abilityLines = abilities.map((text) => {
+      const printedCost = /\bspend (\d+) (\[PerInvestigator\] )?clue(?:s)?\b/i.exec(text.split(':')[0]);
+      if (!printedCost) return `Active Act ability: ${text} (check timing/cost in legal options)`;
+      const required = Number(printedCost[1]) * (printedCost[2] ? playerCount : 1);
+      const held = /as a group|investigators\b/i.test(text.split(':')[0])
+        ? spenders.reduce((sum, i) => sum + tokenCount(i.tokens, 'Clue'), 0)
+        : aiInv && spenders.includes(aiInv) ? tokenCount(aiInv.tokens, 'Clue') : 0;
+      return `Active Act ability: ${text} (printed clue check ${held}/${required}; ${held < required ? 'not enough clues' : 'enough clues by count; check timing/location and other costs'})`;
+    });
+    const objective = `${position}${clueObjective ? ` — ${clueObjective}` : ''}`;
+    actObjectives.push(objective, ...abilityLines);
     lines.push(
-      `Act: ${actName}${actClues > 0 ? ` (clues on act: ${actClues})` : ''}${clueObjective ? ` — ${clueObjective}` : ''}${actText ? ` — ${actText}` : ''}`,
+      `${objective}${actClues > 0 ? ` (clues on act: ${actClues})` : ''}${actText ? ` — ${actText}` : ''}`,
+      ...abilityLines,
     );
   }
 
@@ -482,7 +506,7 @@ export function serializeGameState(
 
     const engaged = (inv.engagedEnemies ?? [])
       .map((eid) => game.enemies[eid])
-      .filter((e): e is RawEnemy => Boolean(e));
+      .filter((e): e is RawEnemy => Boolean(e) && isLiveEnemy(e));
     if (engaged.length > 0) {
       const eStrs = engaged.map((e) => {
         trackCard(e.cardCode);
@@ -563,7 +587,16 @@ export function serializeGameState(
   }
 
   // All Enemies in play
-  const allEnemies = Object.values(game.enemies ?? {});
+  const allEnemies = Object.values(game.enemies ?? {}).filter(isLiveEnemy);
+  const eliteEnemies = allEnemies.filter((e) => {
+    const card = db.getCardEn(e.cardCode);
+    return /\bElite\b/i.test(card?.real_traits || card?.traits || '');
+  });
+  const enemyAnchors = [
+    `Live Enemies in Play: ${allEnemies.map((e) => db.getCardNameEn(e.cardCode)).join('; ') || 'NONE'}`,
+    `Live Elite Enemies in Play: ${eliteEnemies.map((e) => db.getCardNameEn(e.cardCode)).join('; ') || 'NONE'}`,
+  ];
+  lines.push(...enemyAnchors);
   if (allEnemies.length > 0) {
     lines.push('## Enemies in Play');
     for (const e of allEnemies) {
@@ -632,7 +665,9 @@ export function serializeGameState(
   const partnerLocId = investigatorLocationId(partnerInv);
   const compactParts = [
     `Scenario: ${scenarioNameEn} | Phase: ${phaseEn} | Doom: ${totalBoardDoom(game)} | TotalClues: ${game.totalClues ?? 0}`,
+    ...agendaClock,
     ...actObjectives,
+    ...enemyAnchors,
     ...highlights.filter((line) => !line.startsWith('Map distances')),
     aiInv
       ? `AI (${aiNameEn}): Loc=${aiLocObj ? formatLocationNameEn(aiLocObj, db) : '?'}(Shroud=${aiLocObj?.modifiedShroud ?? '?'},Clues=${tokenCount(aiLocObj?.tokens, 'Clue')}) Actions=${aiInv.remainingActions ?? 0} HP=${aiInv.health - tokenCount(aiInv.tokens, 'Damage')}/${aiInv.health} Sanity=${aiInv.sanity - tokenCount(aiInv.tokens, 'Horror')}/${aiInv.sanity} Res=${tokenCount(aiInv.tokens, 'Resource')} Clues=${tokenCount(aiInv.tokens, 'Clue')} Skills(W/I/C/A)=${aiInv.modifiedWillpower ?? aiInv.willpower}/${aiInv.modifiedIntellect ?? aiInv.intellect}/${aiInv.modifiedCombat ?? aiInv.combat}/${aiInv.modifiedAgility ?? aiInv.agility} Engaged=${(aiInv.engagedEnemies ?? []).map((id) => (game.enemies[id] ? db.getCardNameEn(game.enemies[id].cardCode) : id)).join(',') || 'None'}`
@@ -655,6 +690,36 @@ export function serializeGameState(
     (aiInv?.remainingActions ?? 0) >= 3 &&
     !game.inAction &&
     !game.skillTest;
+
+  const round = game.roundCount ?? game.undoRoundStep;
+  const table = roster.filter(isInPlay).sort((a, b) => a.id.localeCompare(b.id));
+  const critical = table.filter((i) =>
+    i.health - tokenCount(i.tokens, 'Damage') <= 2 || i.sanity - tokenCount(i.tokens, 'Horror') <= 2 ||
+    attackRisk(game, i, db, false)?.lethal);
+  const assessmentsReady = round != null && !game.inSetup && game.gameState.tag === 'IsActive' &&
+    actObjectives.length > 0 && agendaClock.length > 0 && table.length > 0;
+  const boardKey = assessmentsReady ? JSON.stringify([scenario?.id,
+      Object.values(game.acts).map((a) => [a.id, a.sequence]).sort(),
+      Object.values(game.agendas).map((a) => [a.id, a.sequence]).sort(),
+      eliteEnemies.map((e) => e.id).sort(), critical.map((i) => i.id), table.map((i) => i.id)]) : undefined;
+  const assessment = boardKey ? {
+    key: JSON.stringify([round, boardKey]),
+    boardKey,
+    investigation: game.phase === 'InvestigationPhase',
+    facts: [
+      ...agendaClock, ...actObjectives, ...enemyAnchors,
+      ...compactParts.filter((line) => line && /^(?:AI \(|Partner \(|Enemies:)/.test(line)),
+      ...table.map((inv) => {
+        const assets = Object.values(game.assets).filter((a) => !a.flipped && (a.controller === inv.id || a.controller == null && inv.assets?.includes(a.id)));
+        const risk = attackRisk(game, inv, db, false);
+        return `${db.getCardNameEn(inv.cardCode)}: ${inv.remainingActions ?? 0} actions, ` +
+          `${tokenCount(inv.tokens, 'Clue')} clues, ${tokenCount(inv.tokens, 'Resource')} resources, ` +
+          `public ready assets ${assets.filter((a) => !a.exhausted).map((a) => db.getCardNameEn(a.cardCode)).join(', ') || 'none'}` +
+          (risk ? `; incoming enemy phase pressure ${risk.damage} damage / ${risk.horror} horror${risk.lethal ? ' (lethal if unchanged)' : ''}` : '');
+      }),
+      ...highlights.filter((line) => line.startsWith('Map distances')),
+    ].join('\n'),
+  } : undefined;
 
   return {
     summaryEn,
@@ -682,6 +747,7 @@ export function serializeGameState(
     crisisReasons,
     isStartOfAiTurn,
     roundHint: game.roundCount ?? Math.max(1, Math.floor(totalBoardDoom(game) + 1)),
+    assessment,
   };
 }
 

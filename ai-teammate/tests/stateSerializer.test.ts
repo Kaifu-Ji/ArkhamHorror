@@ -253,6 +253,29 @@ test('active Acts serialize fixed and per-player clue costs and the explicit def
   assert.match(serializeGameState(game, 'ai-player', db).summaryEn, /team spendable clues 4 \/ required 5 \(need 1 more\)/);
 });
 
+test('board facts separate printed spawns from live elite enemies and expose active Act clue costs', () => {
+  const game = buildSampleGame();
+  game.roundCount = 1;
+  const db = CardDb.fromInMemory([
+    { code: '01108', name: 'Search', text: '[action] Spend 9 clues: Draw the top card.' },
+    { code: '01105', name: 'The Clock', text: 'Spawn the Hidden Boss.' },
+    { code: '01157', name: 'Hidden Boss', traits: 'Monster. Elite.' },
+  ]);
+  game.acts = { '01108': { id: '01108', sequence: [1, 'A'] } };
+  game.agendas = { '01105': { id: '01105', sequence: { agendaSequenceStep: 1, agendaSequenceSide: 'A' }, doomThreshold: { tag: 'Static', contents: 5 } } };
+  const boss = { id: 'boss', cardCode: '01157', placement: { tag: 'OutOfPlay', contents: 'SetAsideZone' } };
+  game.enemies = { boss };
+  const before = serializeGameState(game, 'ai-player', db);
+  assert.match(before.summaryEn, /Agenda 1A: The Clock .*total doom 2 \/ threshold 5/);
+  assert.match(before.summaryEn, /Agenda card text \(rules\/conditions, not a record of what has happened\): Spawn the Hidden Boss/);
+  assert.match(before.compactStateForL1, /Live Elite Enemies in Play: NONE/);
+  assert.match(before.compactStateForL1, /Active Act ability: \[Action\].*printed clue check \d+\/9; not enough clues/i);
+  boss.placement = { tag: 'AtLocation', contents: 'loc-study' };
+  const after = serializeGameState(game, 'ai-player', db);
+  assert.match(after.summaryEn, /Live Elite Enemies in Play: Hidden Boss/);
+  assert.notEqual(after.assessment?.boardKey, before.assessment?.boardKey);
+});
+
 test('public tactical math is unchanged by scenario code and hides unrevealed data', () => {
   const game = buildSampleGame();
   game.skillTest = null;

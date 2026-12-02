@@ -76,6 +76,7 @@ function loadDotEnvIfPresent(): void {
   for (const envPath of candidates) {
     if (!fs.existsSync(envPath)) continue;
     const raw = fs.readFileSync(envPath, 'utf8');
+    const values = new Map<string, string>();
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
@@ -89,10 +90,9 @@ function loadDotEnvIfPresent(): void {
       ) {
         val = val.slice(1, -1);
       }
-      if (process.env[key] === undefined) {
-        process.env[key] = val;
-      }
+      values.set(key, val);
     }
+    for (const [key, val] of values) if (process.env[key] === undefined) process.env[key] = val;
     break;
   }
 }
@@ -207,7 +207,7 @@ export function loadConfig(): AppConfig {
       deepseek: {
         baseUrl: (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/+$/, ''),
         apiKey: process.env.DEEPSEEK_API_KEY || '',
-        model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+        model: process.env.DEEPSEEK_MODEL || 'deepseek-flash',
       },
       gemini: {
         baseUrl: (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, ''),

@@ -69,6 +69,63 @@ function makeChoiceQuestion(
   };
 }
 
+test('one public round assessment reaches both seats and refreshes only on a new round or board change', async () => {
+  const dir = makeTempDir();
+  try {
+    const config = loadConfig();
+    config.system1.confidenceThreshold = 0.72;
+    const shared = new TacticalMemoryStore(path.join(dir, 'shared'));
+    let assessments = 0;
+    let l1Notes = '';
+    let l2Prompt = '';
+    const l1 = {
+      isEnabled: true,
+      deploymentName: 'decision',
+      evaluateChoice: async (params: Parameters<SystemOneClient['evaluateChoice']>[0]): Promise<SystemOneResult> => {
+        l1Notes = params.tacticalMemoryCompact;
+        return { chosenAnswerIndex: 0, chosenOptionKey: 'opt_0', confidence: 0.68, riskScore: 0.5,
+          topProbability: 0.68, probabilities: {}, escalateProbability: 0, usage: null, model: 'decision', latencyMs: 1 };
+      },
+    };
+    const l2: System2Client = {
+      provider: 'azure-foundry', modelName: 'terra', isConfigured: true,
+      complete: async (messages) => {
+        const prompt = messages.find((m) => m.role === 'user')?.content ?? '';
+        const assessment = prompt.startsWith('Live Enemies');
+        if (assessment) assessments++;
+        else l2Prompt = prompt;
+        return { provider: 'azure-foundry', model: 'terra', latencyMs: 1, usage: null, text: JSON.stringify(assessment
+          ? { situationBrief: `Public board ${assessments}`, priorities: ['Search', 'Guard', 'Prepare'], resignPolicy: 'DO_NOT_RESIGN' }
+          : { choice_index: 0 }) };
+      },
+    };
+    const router = (seat: string) => {
+      const store = new TacticalMemoryStore(path.join(dir, seat));
+      store.setDeckPlaybook('g1', 'Private deck guide');
+      return new DecisionRouter(config, l1, l2, store, new DecisionLogger(path.join(dir, seat)), shared);
+    };
+    const [first, second] = [router('first'), router('second')];
+    const board = (key = 'r1', boardKey = 'Act 1', investigation = true) => mockState({
+      assessment: { key, boardKey, facts: 'Live Enemies in Play: NONE', investigation },
+    });
+    const q = makeChoiceQuestion();
+    assert.equal((await first.decide('g1', 1, board('start', 'Act 1', false), q, true)).tier, 'L1');
+    assert.equal(assessments, 0);
+    assert.equal((await first.decide('g1', 2, board(), q, true)).tier, 'L1');
+    assert.equal((await second.decide('g1', 3, board(), q, true)).tier, 'L1');
+    assert.equal(assessments, 1);
+    assert.match(l1Notes, /Public board 1[\s\S]*P1: Search/);
+    await second.decide('g1', 4, board('r2', 'Act 1', false), q, true);
+    assert.equal(assessments, 1);
+    const critical = makeChoiceQuestion({ options: q.options.map((o) => ({ ...o, earlyResign: true })) });
+    assert.equal((await second.decide('g1', 5, board('r2-advanced', 'Act 2', false), critical, true)).tier, 'L2');
+    assert.equal(assessments, 2);
+    assert.match(l2Prompt, /Public board 2[\s\S]*DO_NOT_RESIGN/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows without calling L1/L2', async () => {
   const dir = makeTempDir();
   try {

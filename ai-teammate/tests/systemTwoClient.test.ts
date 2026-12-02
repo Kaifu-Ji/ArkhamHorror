@@ -23,6 +23,40 @@ const messages = [{ role: 'user' as const, content: 'Choose an action' }];
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 const now = Date.parse('2026-01-01T00:00:00Z');
+
+test('DeepSeek retries a throttle, uses only final JSON, and counts native cache hits', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.model, 'deepseek-flash');
+    assert.equal(body.reasoning_effort, 'low');
+    assert.equal(body.temperature, undefined);
+    assert.equal(body.max_tokens, 1600);
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    return ++attempts === 1 ? new Response('rate limited', { status: 429, headers: { 'Retry-After': '1' } })
+      : Response.json({
+        model: 'deepseek-flash',
+        choices: [{ message: { reasoning_content: 'not an answer', content: '<think>ignore</think> {"choice_index":1}' } }],
+        usage: { prompt_tokens: 80, completion_tokens: 16, prompt_cache_hit_tokens: 60 },
+      });
+  });
+  const cfg = loadConfig().system2;
+  let throttled = 0;
+  const client = createSystem2Client({
+    ...cfg, provider: 'deepseek', reasoningEffort: 'low', maxTokens: 1600, timeoutMs: 10_000,
+    deepseek: { baseUrl: 'https://deepseek.example/v1', apiKey: 'mock-key', model: 'deepseek-flash' },
+  }, undefined, () => throttled++);
+  const completion = client.complete(messages, { jsonMode: true, maxTokens: 500 });
+  void completion.catch(() => undefined);
+  await flush();
+  t.mock.timers.tick(1000);
+  assert.equal((await completion).text, '{"choice_index":1}');
+  assert.deepEqual((await completion).usage, { inputTokens: 80, outputTokens: 16, cachedInputTokens: 60 });
+  assert.equal(attempts, 2);
+  assert.equal(throttled, 1);
+});
+
 for (const headers of [
   { 'Retry-After': '1' },
   { 'Retry-After': new Date(now + 1000).toUTCString() },

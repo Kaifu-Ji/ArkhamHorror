@@ -54,6 +54,8 @@ npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stat
 
 每次运行创建两个独立的本地测试账号和一局可观战的《狂热者之夜》战役；账号和牌局都保留在数据库中。该命令默认最多提交 1200 次答案、运行 30 分钟，可用 `--max-steps` 和 `--max-seconds` 降低上限。`--difficulty Hard` 可跑困难难度。若 Compose 容器使用默认名称，`--docker-stats` 同时采样网页和数据库的 CPU、内存。逐步记录和汇总 JSON 默认保存在 git 忽略的 `ai-teammate/data/dual-ai-*`，也可用 `--output-dir` 指定。单次试跑不代表通关率。
 
+对比 System 2 时，可为每个进程分别设置 `SYSTEM2_PROVIDER`，并用相同的 `--seat-1 zoey-samaras-64403 --seat-2 rex-murphy-64404`。DeepSeek 官方接口使用 `DEEPSEEK_MODEL=deepseek-flash`；密钥只放在本地未跟踪的 `.env`。进程变量优先于 `.env`；同一 `.env` 有重复定义时最后一项生效。汇总区分实际返回的模型及输入、缓存和输出 token；DeepSeek 峰谷计费须按实际调用时间和官方费率核算，不能套用 Terra 单价。
+
 佐伊和黛西按各自预设路线用可用 XP 换牌，升级不调用模型；签名牌和弱点不进入替换表，战役剧情牌仍由引擎保管。跑测工具用已确认的购买记录结转剩余 XP，不依赖后端的已花 XP 显示。
 
 想试佐伊（ArkhamDB #64403）和雷克斯（#64404）时，在跑测命令后加 `--seat-1 zoey-samaras-64403 --seat-2 rex-murphy-64404`。这两套牌也可以在 AI 队友的预设选项中手动选择。[牌表来源与升级说明](ai-partner-deck-sources.md)；使用指南可在 `ai-teammate/src/data/partnerDecks.ts` 按换牌、出牌顺序、经济和弱点分别调整。

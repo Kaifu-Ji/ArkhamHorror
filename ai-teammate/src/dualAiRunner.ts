@@ -75,19 +75,21 @@ function latency(values: number[]) {
 
 type ModelCall = {
   seat: number; scenario: string; tier: 'L1' | 'L2'; ms: number;
-  usage: TokenUsage | null; error?: string;
+  usage: TokenUsage | null; model?: string; error?: string;
 };
 
-export function modelBill(calls: ModelCall[]) {
+export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
   return Object.fromEntries((['L1', 'L2'] as const).map((tier) => {
     const rows = calls.filter((c) => c.tier === tier);
     const usage = rows.flatMap((c) => c.usage ? [c.usage] : []);
     const input = usage.reduce((sum, u) => sum + u.inputTokens, 0);
     const output = usage.reduce((sum, u) => sum + u.outputTokens, 0);
     const cached = usage.reduce((sum, u) => sum + (u.cachedInputTokens ?? 0), 0);
-    const usd = (tier === 'L1' ? input * 0.042 : input - cached + cached * 0.05 + output * 5) / 1e6;
+    const usd = tier === 'L1' ? input * 0.042 / 1e6
+      : provider === 'azure-foundry' ? (input - cached + cached * 0.05 + output * 5) / 1e6 : null;
     return [tier, {
-      ...latency(rows.map((c) => c.ms)), input, output, cached, usd, aud: usd * 1.42,
+      ...latency(rows.map((c) => c.ms)), input, output, cached, usd, aud: usd === null ? null : usd * 1.42,
+      models: [...new Set(rows.flatMap((c) => c.model ? [c.model] : []))],
       missingUsage: rows.length - usage.length, failures: rows.filter((c) => c.error).length,
       cachedReported: usage.filter((u) => u.cachedInputTokens !== undefined).length,
     }];
@@ -169,14 +171,14 @@ async function main() {
   if (!['http:', 'https:'].includes(base.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname) || base.port === '3110') {
     throw new Error('Dual-AI runner requires a loopback Arkham web backend distinct from port 3110');
   }
-  if (cfg.system2.provider !== 'azure-foundry') throw new Error('Dual-AI billing requires Azure Foundry System 2');
+  if (!['azure-foundry', 'deepseek'].includes(cfg.system2.provider)) throw new Error('Dual-AI runner supports Azure Foundry and DeepSeek System 2');
   const started = performance.now();
   const deadline = AbortSignal.timeout(seconds * 1000);
   const id = randomBytes(6).toString('hex');
   const dir = path.join(path.resolve(values['output-dir'] ?? cfg.dataDir), `dual-ai-${id}`);
   mkdirSync(dir, { recursive: true });
   const log = (type: string, detail: object) => {
-    appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ type, ...detail })}\n`);
+    appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ type, timestamp: new Date().toISOString(), ...detail })}\n`);
   };
   const db = new CardDb({
     cardsEnPath: cfg.cardsEnPath, cardsZhPath: cfg.cardsZhPath,
@@ -199,25 +201,28 @@ async function main() {
   let status = 'stopped';
   let failure: string | undefined;
 
-  async function measure<T extends { usage: TokenUsage | null }>(seat: number, tier: ModelCall['tier'], run: () => Promise<T>) {
+  async function measure<T extends { usage: TokenUsage | null; model: string }>(seat: number, tier: ModelCall['tier'], run: () => Promise<T>) {
     deadline.throwIfAborted();
     const t = performance.now();
     let usage: TokenUsage | null = null;
+    let model: string | undefined;
     let error: string | undefined;
     try {
       const result = await run();
       usage = result.usage;
+      model = result.model;
       return result;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       throw e;
     } finally {
-      const entry = { seat, scenario, tier, usage, ms: performance.now() - t, error };
+      const entry = { seat, scenario, tier, usage, model, ms: performance.now() - t, error };
       calls.push(entry);
       log('model', entry);
     }
   }
 
+  const roundMemory = new TacticalMemoryStore(path.join(dir, 'round-assessment'));
   const seats = presets.map((preset, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
     const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
@@ -234,7 +239,7 @@ async function main() {
       }, {
         provider: system2.provider, modelName: system2.modelName, isConfigured: system2.isConfigured,
         complete: (messages, options) => measure(n + 1, 'L2', () => system2.complete(messages, options)),
-      }, memory, new DecisionLogger(path.join(dir, `seat-${n + 1}`))),
+      }, memory, new DecisionLogger(path.join(dir, `seat-${n + 1}`)), roundMemory),
     };
   });
   const partner = (n: number) => seats[n === 1 ? 1 : 0];
@@ -272,7 +277,7 @@ async function main() {
     await Promise.all(seats.map(({ api }) => api.ensureAuthenticated()));
     gameId = await seats[0].api.createCampaign(difficulty, `Dual AI ${difficulty} ${id}`);
     console.log(`[dual-ai] Game ${gameId} | ${dir}`);
-    log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn), presetIds: presets.map((p) => p.id) });
+    log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn), presetIds: presets.map((p) => p.id), models: seats[0].router.modelsInfo });
     await seats[1].api.joinGame(gameId);
     const wsUrl = new URL(`/api/v1/arkham/games/${gameId}`, base);
     wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -425,11 +430,11 @@ async function main() {
     const stats = Object.fromEntries(scopes.map((code) => [code ?? 'total', Object.fromEntries([null, 1, 2].map((n) => [
       n ?? 'both', {
         decisions: decisionStats(decisions.filter((d) => (!code || d.scenario === code) && (!n || d.seat === n))),
-        models: modelBill(calls.filter((d) => (!code || d.scenario === code) && (!n || d.seat === n))),
+        models: modelBill(calls.filter((d) => (!code || d.scenario === code) && (!n || d.seat === n)), cfg.system2.provider),
       },
     ]))]));
     writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({
-      status, failure, gameId, difficulty, submitted, elapsedMs: performance.now() - started,
+      status, failure, gameId, difficulty, submitted, models: seats[0].router.modelsInfo, elapsedMs: performance.now() - started,
       elapsedByScenarioMs: elapsed, lastBoard: lastGame && snapshot(lastGame, rounds, seats), scenarios, stats, compute,
     }, null, 2));
     console.log(`[dual-ai] ${status} | ${path.join(dir, 'summary.json')}`);

@@ -62,6 +62,12 @@ export interface TurnSummaryEntry {
   actions: string[];
 }
 
+export interface RoundPriorityStack {
+  situationBrief: string;
+  priorities: [string, string, string];
+  resignPolicy: 'DO_NOT_RESIGN' | 'RESIGN_IF_LETHAL' | 'SAFE_RESIGN_OK';
+}
+
 export interface TacticalMemory {
   gameId: string;
   scenarioName: string;
@@ -74,6 +80,7 @@ export interface TacticalMemory {
   pilotingGuideEn?: string;
   activeTurnPlan: string;
   activeTurnPlanRound: number;
+  roundAssessment?: { key: string; boardKey: string; priority?: RoundPriorityStack };
   agreements: TacticalAgreement[];
   chatHistory: ChatMessage[];
   recentActions: RecordedAction[];

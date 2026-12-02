@@ -14,6 +14,9 @@ export function investigatorLocationId(inv: RawInvestigator | undefined | null):
 }
 
 export const isInPlay = (inv: RawInvestigator) => !inv.defeated && !inv.resigned && !inv.eliminated;
+export const isLiveEnemy = (enemy: RawEnemy) => !enemy.defeated && !enemy.flipped &&
+  !/^(?:OutOfPlay|OutOfGame|FacedownInThreatArea|StillInHand|HiddenInHand|OnTopOfDeck|StillInDiscard|StillInEncounterDiscard|Unplaced|Limbo)$/
+    .test(enemy.placement?.tag ?? '');
 export const isEngaged = (enemy: RawEnemy, inv: RawInvestigator) =>
   enemy.engagedInvestigators?.includes(inv.id) || inv.engagedEnemies?.includes(enemy.id) ||
   (enemy.placement?.tag === 'InThreatArea' && enemy.placement.contents === inv.id);
@@ -58,7 +61,7 @@ export function attackRisk(game: RawGame, inv: RawInvestigator, db: CardDb, oppo
   let uncertain = mods.some(({ tag }) => /^(?:HealthModifier|SanityModifier|DamageTaken|HorrorTaken|CannotBeDamaged|MayIgnoreAttacksOfOpportunity)/.test(tag))
     || inv.form?.tag === 'TransfiguredForm';
   for (const enemy of Object.values(game.enemies)) {
-    if (enemy.exhausted !== false || enemy.defeated || enemy.flipped) continue;
+    if (enemy.exhausted !== false || !isLiveEnemy(enemy)) continue;
     const enemyMods = modifierTypes(enemy.modifiers);
     if (enemyMods.some(({ tag }) => tag === 'CannotAttack' || opportunity && tag === 'CannotMakeAttacksOfOpportunity')) continue;
     const card = db.getCardEn(enemy.cardCode);
@@ -180,7 +183,7 @@ export function tacticalHighlights(game: RawGame, self: RawInvestigator, db: Car
     return `in play: ${equipped.join(', ') || 'none'}; in hand: ${ready.join(', ') || 'none'}`;
   };
   lines.push(`Setup: Weapon ${setup(weapon)} | Clue/economy engine ${setup(engine)} | Hand ${(self.hand ?? []).length}/${self.handSizeLimit ?? '8 base'}`);
-  const engaged = Object.values(game.enemies).filter((e) => !e.flipped && !e.defeated && isEngaged(e, self));
+  const engaged = Object.values(game.enemies).filter((e) => isLiveEnemy(e) && isEngaged(e, self));
   const attacks = assets.flatMap(({ asset, card }) => {
     if (!weapon(card) || asset.exhausted) return [];
     const text = db.getCardTextEn(asset.cardCode, false);

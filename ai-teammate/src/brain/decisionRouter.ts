@@ -1,6 +1,6 @@
 import type { AppConfig } from '../config.js';
 import type { AnswerPayload } from '../types/arkham.js';
-import type { BrainTier, DecisionLogEntry, TokenUsage } from '../types/ai.js';
+import type { BrainTier, DecisionLogEntry, RoundPriorityStack, TokenUsage } from '../types/ai.js';
 import {
   PERMANENT_TACTICAL_GUIDE_EN,
   formatKeywordGlossaryEn,
@@ -54,6 +54,7 @@ export class DecisionRouter {
     private readonly system2: System2Client,
     private readonly memoryStore: TacticalMemoryStore,
     private readonly decisionLogger: DecisionLogger,
+    private readonly roundMemory = memoryStore,
   ) {}
 
   get modelsInfo() {
@@ -106,6 +107,43 @@ export class DecisionRouter {
     }
   }
 
+  private async ensureRoundPriority(gameId: string, state: SerializedGameState) {
+    const board = state.assessment;
+    if (!board || !this.system2.isConfigured) return;
+    const previous = this.roundMemory.getOrCreate(gameId).roundAssessment;
+    if (previous?.key === board.key || !board.investigation && (!previous || previous.boardKey === board.boardKey)) return;
+    const attempt = { key: board.key, boardKey: board.boardKey };
+    this.roundMemory.setRoundAssessment(gameId, attempt);
+    try {
+      const response = await this.system2.complete([
+        { role: 'system', content: `${PERMANENT_TACTICAL_GUIDE_EN}
+
+Give the whole team one concise round assessment. Agenda text describes rules and possible future events, never evidence that a creature spawned. Use only the live enemy lists. Assign concrete goals to investigators by name, in order. Don't invent costs, assets, safe paths or a boss. Resignation is not victory: reserve it for unavoidable defeat or a finished partial objective and exhausted clock. Output JSON only:
+{"situationBrief":"one short factual sentence","priorities":["P1 concrete goal","P2 concrete goal","P3 concrete goal"],"resignPolicy":"DO_NOT_RESIGN or RESIGN_IF_LETHAL or SAFE_RESIGN_OK"}` },
+        { role: 'user', content: board.facts },
+      ], { jsonMode: true, maxTokens: 700 });
+      const parsed = extractJsonObject<Partial<RoundPriorityStack>>(response.text);
+      if (typeof parsed.situationBrief !== 'string' || !parsed.situationBrief.trim() ||
+          !Array.isArray(parsed.priorities) || parsed.priorities.length !== 3 ||
+          !parsed.priorities.every((goal) => typeof goal === 'string' && goal.trim()) ||
+          !parsed.resignPolicy || !['DO_NOT_RESIGN', 'RESIGN_IF_LETHAL', 'SAFE_RESIGN_OK'].includes(parsed.resignPolicy)) {
+        throw new Error('Invalid round priority schema');
+      }
+      const [p1, p2, p3] = parsed.priorities;
+      this.roundMemory.setRoundAssessment(gameId, { ...attempt, priority: {
+        situationBrief: parsed.situationBrief.trim().slice(0, 200),
+        priorities: [p1.trim().slice(0, 140), p2.trim().slice(0, 140), p3.trim().slice(0, 140)],
+        resignPolicy: parsed.resignPolicy,
+      } });
+    } catch (error) {
+      console.warn('[DecisionRouter] Round assessment unavailable:', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private roundPriority(gameId: string, state: SerializedGameState) {
+    return this.roundMemory.formatRoundPriority(gameId, state.assessment?.boardKey);
+  }
+
   /**
    * Routes a formatted game question through the 3-tier L0 -> L1 -> L2 architecture.
    */
@@ -120,6 +158,7 @@ export class DecisionRouter {
     if (question.kind === 'unsupported' || question.kind === 'deck') {
       throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
     }
+    await this.ensureRoundPriority(gameId, state);
 
     // Tier 0: Deterministic rules (0ms)
     const t0Start = performance.now();
@@ -164,7 +203,7 @@ export class DecisionRouter {
     if (this.system1.isEnabled) {
       hooks?.onActivityChange?.('thinking_l1');
       let s1: SystemOneResult;
-      const memCompact = this.memoryStore.formatForPrompt(gameId, true);
+      const memCompact = [this.roundPriority(gameId, state), this.memoryStore.formatForPrompt(gameId, true)].filter(Boolean).join('\n');
       try {
         s1 = await this.system1.evaluateChoice({
           compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
@@ -180,11 +219,12 @@ export class DecisionRouter {
         return outcome;
       }
 
-      const routine = !state.isCrisis && ['general', 'fast_window', 'reaction_window'].includes(question.category);
-      const escalationReason = this.checkSystem1Escalation(s1, routine);
-      if (!escalationReason) {
-        const chosen =
-          question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex) ?? question.options[0];
+      const chosen = question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex);
+      const routineThreshold = this.routineConfidenceThreshold(state, question);
+      const escalationReason = !chosen ? 'l1_invalid_choice'
+        : chosen.earlyResign || chosen.lethalOpportunityAttack ? 'l1_high_consequence_choice'
+          : this.checkSystem1Escalation(s1, routineThreshold);
+      if (chosen && !escalationReason) {
         const outcome: BrainDecisionOutcome = {
           tier: 'L1',
           answerPayload: question.buildAnswer(chosen.answerIndex),
@@ -201,7 +241,7 @@ export class DecisionRouter {
       }
 
       hooks?.onActivityChange?.('planning_l2');
-      const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason, s1);
+      const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason ?? 'l1_invalid_choice', s1);
       this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
       return outcome;
     }
@@ -232,6 +272,7 @@ export class DecisionRouter {
     if (
       state.isStartOfAiTurn &&
       question.category === 'action_turn' &&
+      !this.roundPriority(gameId, state) &&
       mem.activeTurnPlanRound !== state.roundHint
     ) {
       return 'start_of_turn_3_action_planning';
@@ -246,9 +287,17 @@ export class DecisionRouter {
     return null;
   }
 
-  private checkSystem1Escalation(s1: SystemOneResult, routine: boolean): string | null {
+  private routineConfidenceThreshold(state: SerializedGameState, question: FormattedChoiceQuestion): number | undefined {
+    if (state.isCrisis || question.options.some((o) => o.lethalOpportunityAttack || o.earlyResign)) return;
+    if (question.category === 'fast_window' || question.category === 'reaction_window') return 0.62;
+    if (question.category === 'general' && question.options.every((o) => o.labelEn.startsWith('Discard / Mulligan '))) return 0.62;
+    if (question.category === 'skill_commit' && (state.skillTestWinRate ?? 0) >= 0.75 &&
+        question.options.every((o) => ['commit', 'start_test', 'uncommit', 'pass'].includes(o.kind))) return 0.67;
+  }
+
+  private checkSystem1Escalation(s1: SystemOneResult, routineThreshold?: number): string | null {
     const configured = this.config.system1.confidenceThreshold;
-    const threshold = routine && s1.riskScore < 1.5 ? Math.min(configured, 0.62) : configured;
+    const threshold = s1.riskScore < 1.5 ? Math.min(configured, routineThreshold ?? configured) : configured;
     if (s1.confidence < threshold) {
       return `l1_low_confidence(${s1.confidence.toFixed(2)}<${threshold})`;
     }
@@ -316,6 +365,7 @@ export class DecisionRouter {
       question.category === 'mulligan' ? state.ownDeckForOpening : '',
       keywordSection,
       this.choiceCoachAdvice(state, question),
+      this.roundPriority(gameId, state),
       memorySection ? `## Tactical Memory\n${memorySection}` : '',
       question.sourceCardEn ? `## Question Source Card\n${question.sourceCardEn}` : '',
       `## Current Decision Prompt\nCategory: ${question.category} | Prompt: ${question.promptEn}`,
@@ -427,7 +477,7 @@ export class DecisionRouter {
         },
         {
           role: 'user',
-          content: `${state.summaryEn}\n\n## Amount Allocation Prompt\n${question.promptEn}\nConstraint: ${question.targetDescEn}\nSlots:\n${slotLines}`,
+          content: `${state.summaryEn}\n${this.roundPriority(gameId, state)}\n\n## Amount Allocation Prompt\n${question.promptEn}\nConstraint: ${question.targetDescEn}\nSlots:\n${slotLines}`,
         },
       ],
       { jsonMode: true, maxTokens: 600 },

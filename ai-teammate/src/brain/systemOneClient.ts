@@ -130,7 +130,7 @@ export class SystemOneClient {
         best_choice: {
           type: 'choice',
           instructions:
-            'You are a veteran Arkham Horror LCG cooperative player. Pick the single strongest option that avoids unnecessary Attacks of Opportunity, preserves action economy, hits +2 chaos bag odds on important tests, protects core assets, and honors Tactical Notes.',
+            'Pick the strongest legal Arkham LCG option using live enemies, Act costs and round priorities. Avoid AoO, prefer concrete objective progress, and use the displayed post-commit odds and success effects. Do not spend extra cards on a favorable test without meaningful benefit. Agenda text is not evidence that an enemy spawned. Early resignation can lose the scenario.',
           criteria,
         },
         risk_level: {

@@ -159,6 +159,7 @@ export interface RawAgenda {
   sequence?: { agendaSequenceStep?: number; agendaSequenceSide?: string; step?: number; side?: string };
   printedDoomThreshold?: number | null;
   modifiedDoomThreshold?: number | null;
+  doomThreshold?: { tag: string; contents?: unknown };
 }
 
 export interface RawAct {
@@ -269,6 +270,7 @@ export interface RawGame {
   playerCount?: number;
   scenarioSteps: number;
   roundCount?: number;
+  undoRoundStep?: number | null;
   totalDoom?: number;
   totalClues?: number;
   encounterDeckSize?: number;
