@@ -290,7 +290,7 @@ export function serializeGameState(
     const side = ag.sequence?.agendaSequenceSide ?? ag.sequence?.side ?? 'A';
     const agText = db.getCardTextEn(ag.id, ag.flipped || side === 'B');
     corpusParts.push(agText);
-    const clock = `Agenda ${step}${side}: ${agName} (card doom ${agDoom}, total doom ${doom} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - doom)} Mythos check(s) until threshold at +1 doom/round, absent other changes`})`;
+    const clock = `Agenda ${step}${side}: ${agName} (card doom ${agDoom}, total doom ${doom} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - doom)} Mythos check(s) until threshold at +1 doom/round, absent other changes`}). This clock is for the current card; reaching its threshold is not proof of scenario defeat.`;
     agendaClock.push(clock);
     lines.push(clock);
     if (agText) lines.push(`Agenda card text (rules/conditions, not a record of what has happened): ${agText}`);

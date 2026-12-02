@@ -119,7 +119,7 @@ export class DecisionRouter {
       const response = await this.system2.complete([
         { role: 'system', content: `${PERMANENT_TACTICAL_GUIDE_EN}
 
-Give the team one concise assessment. P1: name the most urgent threat or objective and the investigator who acts first. P2: give the partner's concrete follow-up (where, what, and why). P3: only the fallback or preparation that fits before the next doom threshold. Check which investigators can actually contribute clues and when; if the full cost is ready but the window is not open, hold position without spending it elsewhere. Distinguish enemies in play from future Agenda text. Never invent costs, assets, safe paths or enemies. Resign only for otherwise unavoidable defeat or when this scenario explicitly rewards partial progress and the clock rules out better progress. Output JSON only:
+Give one shared assessment from visible facts. P1: the next objective or survival result this round, with the missing cost, contributor or timing window. P2: who unlocks whom and acts first, then the partner's follow-up and the actions or payment it needs. P3: the feasible fallback if the critical test fails or the window is not offered. An individual turn ending is not round end. Never count future enemies, payments or damage as facts. Use DO_NOT_RESIGN by default; a normal or unknown Agenda flip is not a reason to resign. Consider resignation only for unavoidable defeat before any rescue or a confirmed terminal deadline with no better feasible result. Output JSON only:
 {"situationBrief":"one short factual sentence","priorities":["P1 concrete goal","P2 concrete goal","P3 concrete goal"],"resignPolicy":"DO_NOT_RESIGN or RESIGN_IF_LETHAL or SAFE_RESIGN_OK"}` },
         { role: 'user', content: board.facts },
       ], { jsonMode: true, maxTokens: 700, quick: true });
@@ -482,7 +482,7 @@ Give the team one concise assessment. P1: name the most urgent threat or objecti
       [
         {
           role: 'system',
-          content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nOutput strict JSON with exact integer allocations obeying every slot's [min, max] and the total constraint:\n{"amounts": {"<choiceId>": <int>, ...}, "reasoning_zh": "<1-2 concise Chinese sentences using Chinese UI card names>"}`,
+          content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nRead the named payment type before choosing an amount. Weapon uses/charges/ammo come from the asset, not the investigator's resources. For an optional damage/accuracy boost, pay the weapon use against 2+ HP if it saves a likely attack or prevents dangerous Retaliate; skip against a safe 1-HP target already within unboosted lethal range. If target selection comes next, plan for the plausible intended enemy without claiming it is selected. Never count damage before the attack resolves. Other costs follow their printed effects. Output strict JSON with exact integer allocations obeying every slot's [min, max] and the total constraint:\n{"amounts": {"<choiceId>": <int>, ...}, "reasoning_zh": "<1-2 concise Chinese sentences using Chinese UI card names>"}`,
         },
         {
           role: 'user',

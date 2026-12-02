@@ -60,6 +60,27 @@ const baseGame: RawGame = {
   question: {},
 };
 
+test('a blank optional payment prompt exposes the asset and does not imply personal resources', () => {
+  const cost = { tag: 'UseCost', contents: [{ tag: 'AssetWithId', contents: 'weapon' }, 'Charge', 1] };
+  const question: RawQuestion = {
+    tag: 'PayCostQuestion',
+    cost: { tag: 'UpTo', contents: [{ tag: 'Fixed', contents: 1 }, cost] },
+    question: {
+      tag: 'ChoosePaymentAmounts', label: '',
+      paymentAmountChoices: [{ title: 'Roland', choiceId: 'pay', investigatorId: '01001', minBound: 0, maxBound: 1,
+        message: { tag: 'PayCost', contents: ['cost-id', '01001', false, cost] } }],
+    },
+  };
+  const option = formatQuestion(question, { ...baseGame, assets: { weapon: { id: 'weapon', cardCode: '01020' } } }, 'p2', db);
+  assert.equal(option.kind, 'payment_amounts');
+  if (option.kind !== 'payment_amounts') return;
+  assert.match(option.promptEn, /optional.*Charge.*Machete.*not investigator resources/);
+  assert.match(option.slots[0].labelEn, /Roland.*Charge.*Machete/);
+  assert.deepEqual(option.buildAnswer({ pay: 1 }), {
+    tag: 'PaymentAmountsAnswer', contents: { amounts: { pay: 1 }, questionVersion: 42, playerId: 'p2' },
+  });
+});
+
 test('wrapped wire commit and uncommit options show relevant icons and odds, not a forced start', () => {
   const solution = { tag: 'PlayerCard', contents: { id: 'solution', cardCode: 'c02021' } };
   const otherSolution = { ...solution, contents: { ...solution.contents, id: 'committed-solution' } };

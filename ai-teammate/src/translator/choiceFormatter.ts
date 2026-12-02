@@ -400,7 +400,7 @@ function extractAbilityActions(actions: unknown, lang: 'en' | 'zh'): string[] {
   return [];
 }
 
-function describeCost(cost: unknown, lang: 'en' | 'zh'): string {
+function describeCost(cost: unknown, lang: 'en' | 'zh', board?: { game: RawGame; db: CardDb }): string {
   if (!cost || typeof cost !== 'object') return '';
   const c = cost as { tag?: string; contents?: unknown };
   switch (c.tag) {
@@ -415,13 +415,36 @@ function describeCost(cost: unknown, lang: 'en' | 'zh'): string {
     case 'DiscardFromCost':
     case 'DiscardCost':
       return lang === 'zh' ? '弃置' : 'Discard';
-    case 'UseCost':
+    case 'UseCost': {
+      if (board && Array.isArray(c.contents)) {
+        const [matcher, use, amount] = c.contents;
+        if (typeof use === 'string' && typeof amount === 'number') {
+          const asset = matcher?.tag === 'AssetWithId' && typeof matcher.contents === 'string'
+            ? board.game.assets?.[matcher.contents] : undefined;
+          if (asset && !asset.flipped) {
+            const name = lang === 'en' ? board.db.getCardNameEn(asset.cardCode) : board.db.getCardNameZh(asset.cardCode);
+            return lang === 'zh' ? `消耗「${name}」上的 ${amount} ${use}（并非个人资源）`
+              : `spend ${amount} ${use} token(s) from ${name} (not investigator resources)`;
+          }
+          return lang === 'zh' ? `消耗支援上的 ${amount} ${use}` : `spend ${amount} ${use} token(s) from an asset`;
+        }
+      }
       return lang === 'zh' ? '消耗充能/弹药' : 'Spend Use';
+    }
+    case 'UpTo': {
+      if (!Array.isArray(c.contents) || !board) return '';
+      const [limit, unit] = c.contents;
+      const detail = describeCost(unit, lang, board);
+      if (!detail) return '';
+      const count = limit?.tag === 'Fixed' && typeof limit.contents === 'number' ? limit.contents : null;
+      return lang === 'zh' ? `可选支付${count === null ? '' : `，最多 ${count} 次`}：${detail}`
+        : `optional${count === null ? '' : `, up to ${count} time(s)`}: ${detail}`;
+    }
     case 'ClueCost':
       return lang === 'zh' ? '花费线索' : 'Spend Clue';
     case 'Costs':
       return Array.isArray(c.contents)
-        ? c.contents.map((x) => describeCost(x, lang)).filter(Boolean).join('+')
+        ? c.contents.map((x) => describeCost(x, lang, board)).filter(Boolean).join('+')
         : '';
     default:
       return '';
@@ -1319,8 +1342,8 @@ export function formatQuestion(
       continue;
     }
     if (curr.tag === 'PayCostQuestion' && curr.question) {
-      const cEn = describeCost(curr.cost, 'en');
-      const cZh = describeCost(curr.cost, 'zh');
+      const cEn = describeCost(curr.cost, 'en', { game, db });
+      const cZh = describeCost(curr.cost, 'zh', { game, db });
       if (cEn) promptEnParts.push(`Pay cost: ${cEn}`);
       if (cZh) promptZhParts.push(`支付费用：${cZh}`);
       curr = curr.question;
@@ -1389,13 +1412,16 @@ export function formatQuestion(
 
   if (curr.tag === 'ChoosePaymentAmounts') {
     const slots: AmountSlotInfo[] = (curr.paymentAmountChoices ?? []).map(
-      (c: RawPaymentAmountChoice) => ({
-        choiceId: c.choiceId,
-        labelEn: db.translateI18nEn(c.title) || c.title,
-        labelZh: db.translateI18nZh(c.title) || c.title,
-        minBound: c.minBound,
-        maxBound: c.maxBound,
-      }),
+      (c: RawPaymentAmountChoice) => {
+        const cost = c.message?.tag === 'PayCost' && Array.isArray(c.message.contents) ? c.message.contents[3] : undefined;
+        return {
+          choiceId: c.choiceId,
+          labelEn: [db.translateI18nEn(c.title) || c.title, describeCost(cost, 'en', { game, db })].filter(Boolean).join(' — '),
+          labelZh: [db.translateI18nZh(c.title) || c.title, describeCost(cost, 'zh', { game, db })].filter(Boolean).join(' — '),
+          minBound: c.minBound,
+          maxBound: c.maxBound,
+        };
+      },
     );
     const target = curr.paymentAmountTargetValue ?? null;
     const lblEn = curr.label ? db.translateI18nEn(curr.label) : 'Allocate payment amounts';

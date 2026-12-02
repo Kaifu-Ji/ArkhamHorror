@@ -356,6 +356,7 @@ export interface RawPaymentAmountChoice {
   minBound: number;
   maxBound: number;
   title: string;
+  message?: { tag: string; contents?: unknown };
 }
 
 export interface RawMessage {
