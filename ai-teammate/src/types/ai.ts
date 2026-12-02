@@ -71,6 +71,7 @@ export interface TacticalMemory {
   partnerInvestigatorName: string;
   scenarioGoal: string;
   deckPlaybook: string;
+  pilotingGuideEn?: string;
   activeTurnPlan: string;
   activeTurnPlanRound: number;
   agreements: TacticalAgreement[];

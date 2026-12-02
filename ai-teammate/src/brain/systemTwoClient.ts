@@ -1,9 +1,65 @@
 import { execFile } from 'node:child_process';
+import timers from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { AppConfig, System2Provider } from '../config.js';
 import type { TokenUsage } from '../types/ai.js';
 
 const execFileAsync = promisify(execFile);
+const MAX_HTTP_RETRIES = 2;
+const INITIAL_RETRY_DELAY_MS = 500;
+
+function retryAfterMs(headers: Headers): number {
+  const retryAfter = headers.get('retry-after');
+  const standardDelay = retryAfter === null ? 0
+    : /^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000
+    : Date.parse(retryAfter) - Date.now();
+  const azureDelays = ['retry-after-ms', 'x-ms-retry-after-ms'].map((name) => {
+    const value = headers.get(name);
+    return value !== null && /^\d+$/.test(value) ? Number(value) : 0;
+  });
+  return Math.max(0, standardDelay || 0, ...azureDelays);
+}
+
+async function withHttpRetries<T>(
+  url: string,
+  request: RequestInit,
+  timeoutMs: number,
+  parentSignal: AbortSignal | undefined,
+  consume: (response: Response, latencyMs: number) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([controller.signal, parentSignal]) : controller.signal;
+  // The original HTTP timeout covers every attempt, including backoff and body reads.
+  const startedAt = performance.now();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      const response = await fetch(url, { ...request, signal });
+      signal.throwIfAborted();
+      const elapsedMs = performance.now() - startedAt;
+      const retryable = response.status === 429 || (response.status >= 500 && response.status < 600);
+      if (retryable && attempt < MAX_HTTP_RETRIES) {
+        const delayMs = Math.ceil(Math.max(INITIAL_RETRY_DELAY_MS * 2 ** attempt, retryAfterMs(response.headers)));
+        if (elapsedMs + delayMs < timeoutMs) {
+          void response.body?.cancel().catch(() => undefined);
+          await timers.setTimeout(delayMs, undefined, { signal });
+          continue;
+        }
+      }
+
+      const result = await consume(response, Math.round(elapsedMs));
+      signal.throwIfAborted();
+      return result;
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant';
@@ -153,6 +209,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
     private readonly timeoutMs: number,
     private readonly maxTokens: number,
     private readonly temperature: number,
+    private readonly signal?: AbortSignal,
   ) {}
 
   get isConfigured(): boolean {
@@ -189,6 +246,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
       headers: { Authorization: `Bearer ${this.apiKey}` },
       body,
       timeoutMs: this.timeoutMs,
+      signal: this.signal,
       provider: this.provider,
       fallbackModel: this.modelName,
     });
@@ -198,7 +256,7 @@ class OpenAiCompatibleSystem2Client implements System2Client {
 class GeminiSystem2Client implements System2Client {
   readonly provider: System2Provider = 'gemini';
 
-  constructor(private readonly cfg: AppConfig['system2']) {}
+  constructor(private readonly cfg: AppConfig['system2'], private readonly signal?: AbortSignal) {}
 
   get modelName(): string {
     return this.cfg.gemini.model;
@@ -239,21 +297,14 @@ class GeminiSystem2Client implements System2Client {
     }
 
     const url = `${this.cfg.gemini.baseUrl}/models/${encodeURIComponent(this.cfg.gemini.model)}:generateContent`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.cfg.timeoutMs);
-    const t0 = performance.now();
-
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': this.cfg.gemini.apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      const latencyMs = Math.round(performance.now() - t0);
+    return withHttpRetries(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.cfg.gemini.apiKey,
+      },
+      body: JSON.stringify(body),
+    }, this.cfg.timeoutMs, this.signal, async (res, latencyMs) => {
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 300)}`);
@@ -279,9 +330,7 @@ class GeminiSystem2Client implements System2Client {
         model: this.cfg.gemini.model,
         provider: this.provider,
       };
-    } finally {
-      clearTimeout(timer);
-    }
+    });
   }
 }
 
@@ -294,22 +343,15 @@ async function callOpenAiStyleEndpoint(params: {
   provider: System2Provider;
   fallbackModel: string;
 }): Promise<System2Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
-  const t0 = performance.now();
-
-  try {
-    const res = await fetch(params.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...params.headers,
-      },
-      body: JSON.stringify(params.body),
-      signal: params.signal ? AbortSignal.any([controller.signal, params.signal]) : controller.signal,
-    });
-    const latencyMs = Math.round(performance.now() - t0);
+  return withHttpRetries(params.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...params.headers,
+    },
+    body: JSON.stringify(params.body),
+  }, params.timeoutMs, params.signal, async (res, latencyMs) => {
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
       throw new Error(`${params.provider} HTTP ${res.status}: ${errBody.slice(0, 300)}`);
@@ -338,9 +380,7 @@ async function callOpenAiStyleEndpoint(params: {
       model: data.model || params.fallbackModel,
       provider: params.provider,
     };
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSignal): System2Client {
@@ -354,9 +394,10 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
         cfg.timeoutMs,
         cfg.maxTokens,
         cfg.temperature,
+        signal,
       );
     case 'gemini':
-      return new GeminiSystem2Client(cfg);
+      return new GeminiSystem2Client(cfg, signal);
     case 'openai-compatible':
       return new OpenAiCompatibleSystem2Client(
         'openai-compatible',
@@ -366,6 +407,7 @@ export function createSystem2Client(cfg: AppConfig['system2'], signal?: AbortSig
         cfg.timeoutMs,
         cfg.maxTokens,
         cfg.temperature,
+        signal,
       );
     case 'azure-foundry':
     default:

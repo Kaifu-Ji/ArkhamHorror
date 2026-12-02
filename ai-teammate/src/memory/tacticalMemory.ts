@@ -106,8 +106,16 @@ export class TacticalMemoryStore {
     if (scenarioGoal && scenarioGoal.trim()) {
       mem.scenarioGoal = scenarioGoal.trim();
     }
+
     this.save(mem);
     return mem;
+  }
+
+  setPilotingGuide(gameId: string, guide: string): void {
+    const mem = this.getOrCreate(gameId);
+    if (mem.pilotingGuideEn === guide) return;
+    mem.pilotingGuideEn = guide;
+    this.save(mem);
   }
 
   setActiveTurnPlan(gameId: string, plan: string, round: number): TacticalMemory {
@@ -223,6 +231,11 @@ export class TacticalMemoryStore {
           ? `双人配合定位：${mem.deckPlaybook.slice(0, 180)}`
           : `【开局双人配合纲要】\n${mem.deckPlaybook}`,
       );
+    }
+    if (mem.pilotingGuideEn) {
+      parts.push(compact
+        ? `Preset piloting: ${mem.pilotingGuideEn.split('\n').slice(0, 3).join(' ').slice(0, 480)}`
+        : `## Preset piloting guide (apply only to cards and options actually available)\n${mem.pilotingGuideEn}`);
     }
     if (mem.activeTurnPlan) {
       parts.push(`【本回合行动计划】${mem.activeTurnPlan}`);

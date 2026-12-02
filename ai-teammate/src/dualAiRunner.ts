@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { loadConfig } from './config.js';
 import { ArkhamApiClient } from './connector/arkhamApi.js';
 import { CardDb, normalizeCardCode } from './data/cardDb.js';
-import { getPresetDeck, planUpgrade } from './data/presetDecks.js';
+import { PRESET_DECKS, planUpgrade } from './data/presetDecks.js';
 import { DecisionRouter, type BrainDecisionOutcome } from './brain/decisionRouter.js';
 import { SystemOneClient } from './brain/systemOneClient.js';
 import { createSystem2Client } from './brain/systemTwoClient.js';
@@ -149,9 +149,17 @@ async function main() {
     'max-seconds': { type: 'string', default: '1800' },
     'max-steps': { type: 'string', default: '1200' },
     'output-dir': { type: 'string' },
+    'seat-1': { type: 'string', default: DUAL_AI_PRESET_IDS[0] },
+    'seat-2': { type: 'string', default: DUAL_AI_PRESET_IDS[1] },
     'docker-stats': { type: 'boolean', default: false },
   } });
   const difficulty = values.difficulty;
+  const presets = [values['seat-1'], values['seat-2']].map((id) => {
+    const preset = PRESET_DECKS.find((entry) => entry.id === id);
+    if (!preset) throw new Error(`Unknown preset ID: ${id}`);
+    return preset;
+  });
+  if (presets[0].investigatorCode === presets[1].investigatorCode) throw new Error('Dual-AI seats require different investigators');
   if (difficulty !== 'Standard' && difficulty !== 'Hard') throw new Error('--difficulty must be Standard or Hard');
   const seconds = integerFlag('max-seconds', values['max-seconds'], 3600);
   const maxSteps = integerFlag('max-steps', values['max-steps'], 2000);
@@ -210,13 +218,12 @@ async function main() {
     }
   }
 
-  const seats = DUAL_AI_PRESET_IDS.map((presetId, n) => {
+  const seats = presets.map((preset, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
     const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }));
     const system2 = createSystem2Client(cfg.system2, deadline);
     if (!system1.isEnabled || !system2.isConfigured) throw new Error('Both live model deployments must be configured');
     const memory = new TacticalMemoryStore(path.join(dir, `seat-${n + 1}`));
-    const preset = getPresetDeck(presetId);
     return {
       n: n + 1, playerId: '', preset, deck: preset.decklist, xpSpent: 0,
       api: new ArkhamApiClient(base.origin, name, `${name}@local.arkham`, randomBytes(24).toString('hex'), deadline),
@@ -265,7 +272,7 @@ async function main() {
     await Promise.all(seats.map(({ api }) => api.ensureAuthenticated()));
     gameId = await seats[0].api.createCampaign(difficulty, `Dual AI ${difficulty} ${id}`);
     console.log(`[dual-ai] Game ${gameId} | ${dir}`);
-    log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn) });
+    log('game', { gameId, difficulty, seconds, maxSteps, seats: seats.map((s) => s.preset.investigatorNameEn), presetIds: presets.map((p) => p.id) });
     await seats[1].api.joinGame(gameId);
     const wsUrl = new URL(`/api/v1/arkham/games/${gameId}`, base);
     wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';

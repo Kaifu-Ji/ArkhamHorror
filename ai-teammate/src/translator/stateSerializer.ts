@@ -13,6 +13,7 @@ import { collectCoachHints, type CoachHint } from '../brain/coachRules.js';
 import { toTokenRecord, tokenCount } from './tokens.js';
 import { investigatorLocationId, tacticalHighlights, testOdds, totalBoardDoom, unwrapCardContents } from './tacticalSignals.js';
 import { deckAwareness } from './deckAwareness.js';
+import { presetForDeck } from '../data/presetDecks.js';
 
 export { toTokenRecord, tokenCount } from './tokens.js';
 export { investigatorLocationId, unwrapCardContents } from './tacticalSignals.js';
@@ -23,6 +24,7 @@ export interface SerializedGameState {
   /** Compact English state for fast System 1 (Microsoft-Decision-1.1) evaluation. */
   compactStateForL1: string;
   ownDeckForOpening?: string;
+  pilotingGuideEn?: string;
   /** Lightweight mapping of active English card/location names -> Chinese UI names. */
   glossaryLines: string[];
   detectedKeywords: KeywordRule[];
@@ -658,6 +660,8 @@ export function serializeGameState(
     summaryEn,
     compactStateForL1: compactParts.join('\n'),
     ownDeckForOpening: ownDeck?.full,
+    pilotingGuideEn: selectedDeck && aiInv && normalizeCardCode(aiInv.cardCode) === normalizeCardCode(selectedDeck.investigator_code)
+      ? presetForDeck(selectedDeck)?.pilotingGuideEn ?? '' : undefined,
     glossaryLines,
     detectedKeywords,
     coachHints: aiInv ? collectCoachHints(game, aiInv, db) : [],

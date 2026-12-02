@@ -68,6 +68,7 @@ export class DecisionRouter {
    * Generates an opening 2-player deck cooperation playbook once both investigators are known.
    */
   async ensureOpeningPlaybook(gameId: string, state: SerializedGameState): Promise<void> {
+    if (state.pilotingGuideEn !== undefined) this.memoryStore.setPilotingGuide(gameId, state.pilotingGuideEn);
     if (!state.aiInvestigatorCode || !state.partnerInvestigatorCode) return;
     const mem = this.memoryStore.updateIdentity(gameId, {
       scenarioName: state.scenarioNameZh,
@@ -87,7 +88,7 @@ export class DecisionRouter {
           },
           {
             role: 'user',
-            content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Do not infer draw order or your partner's deck.\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
+            content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist and applicable preset guidance to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Verify against available cards and legal options; do not infer draw order or your partner's deck.\n\n${mem.pilotingGuideEn ?? ''}\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
           },
         ],
         { jsonMode: true, maxTokens: 500 },

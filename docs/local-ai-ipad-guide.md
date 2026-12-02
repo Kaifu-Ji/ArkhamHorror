@@ -56,6 +56,8 @@ npm --prefix ai-teammate run test:dual-ai -- --difficulty Standard --docker-stat
 
 佐伊和黛西按各自预设路线用可用 XP 换牌，升级不调用模型；签名牌和弱点不进入替换表，战役剧情牌仍由引擎保管。跑测工具用已确认的购买记录结转剩余 XP，不依赖后端的已花 XP 显示。
 
+想试佐伊（ArkhamDB #64403）和雷克斯（#64404）时，在跑测命令后加 `--seat-1 zoey-samaras-64403 --seat-2 rex-murphy-64404`。这两套牌也可以在 AI 队友的预设选项中手动选择。[牌表来源与升级说明](ai-partner-deck-sources.md)；使用指南可在 `ai-teammate/src/data/partnerDecks.ts` 按换牌、出牌顺序、经济和弱点分别调整。
+
 战术提示读取实时盘面和当前卡面，不按剧本名称套攻略。AI 开局会看到自己按类别整理的无序牌表；实战只使用自己牌库的剩余张数估算，不读取牌序或队友手牌。未解析的混乱符号、抽额外标记、搜索路径限制和特殊伤害规则可能让估算与实际结算不同。
 
 跑测时会连接一席玩家 WebSocket，旁观者可用控制台输出的牌局 ID 打开 `/#/games/<id>/spectate`。逐步记录单独标记 L1 的 HTTP 429（包括重试成功的请求），并记录 L2 返回的缓存输入 token。

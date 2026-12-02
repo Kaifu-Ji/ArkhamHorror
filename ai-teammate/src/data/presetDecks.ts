@@ -1,5 +1,9 @@
 import type { ArkhamDBDecklist } from '../types/arkham.js';
 import { normalizeCardCode, type CardDb } from './cardDb.js';
+import { COMMUNITY_PARTNER_DECKS } from './partnerDecks.js';
+
+export type UpgradePurchase = readonly [from: string | null, to: string, xp: number, copies?: number];
+type UpgradeStep = UpgradePurchase | { together: readonly UpgradePurchase[] };
 
 export interface PresetDeck {
   id: string;
@@ -10,7 +14,8 @@ export interface PresetDeck {
   roleLabelZh: string;
   summaryZh: string;
   decklist: ArkhamDBDecklist;
-  upgrades?: readonly (readonly [from: string, to: string, xp: number])[];
+  upgrades?: readonly UpgradeStep[];
+  pilotingGuideEn?: string;
 }
 
 export const PRESET_DECKS: PresetDeck[] = [
@@ -226,6 +231,8 @@ export const PRESET_DECKS: PresetDeck[] = [
   },
 ];
 
+PRESET_DECKS.push(...COMMUNITY_PARTNER_DECKS);
+
 export function getPresetDeck(idOrCode?: string | null): PresetDeck {
   if (!idOrCode) return PRESET_DECKS[0];
   const found = PRESET_DECKS.find(
@@ -234,17 +241,36 @@ export function getPresetDeck(idOrCode?: string | null): PresetDeck {
   return found ?? PRESET_DECKS[0];
 }
 
+export function presetForDeck(deck: ArkhamDBDecklist): PresetDeck | undefined {
+  return PRESET_DECKS.find((preset) => preset.decklist.id === deck.id &&
+    preset.investigatorCode === normalizeCardCode(deck.investigator_code));
+}
+
 export function planUpgrade(deck: ArkhamDBDecklist, availableXp: number) {
-  const slots = { ...deck.slots };
-  const upgrades = PRESET_DECKS.find((preset) => preset.investigatorCode === normalizeCardCode(deck.investigator_code))?.upgrades ?? [];
+  let slots = { ...deck.slots };
+  const upgrades = presetForDeck(deck)?.upgrades ?? [];
   const added: string[] = [];
   let spent = 0;
-  for (const [from, to, xp] of upgrades) {
-    while ((slots[from] ?? 0) > 0 && (slots[to] ?? 0) < 2 && spent + xp <= availableXp) {
-      if (--slots[from] === 0) delete slots[from];
-      slots[to] = (slots[to] ?? 0) + 1;
+  const buy = (into: typeof slots, [from, to, , limit = from === null ? 1 : 2]: UpgradePurchase) => {
+    if ((into[to] ?? 0) >= limit || (from !== null && (into[from] ?? 0) <= 0)) return false;
+    if (from !== null && --into[from] === 0) delete into[from];
+    into[to] = (into[to] ?? 0) + 1;
+    return true;
+  };
+  for (const step of upgrades) {
+    if ('together' in step) {
+      const next = { ...slots };
+      if (!step.together.every((purchase) => buy(next, purchase))) continue;
+      const xp = step.together.reduce((sum, purchase) => sum + purchase[2], 0);
+      if (spent + xp > availableXp) break;
+      slots = next;
       spent += xp;
-      added.push(to);
+      added.push(...step.together.map((purchase) => purchase[1]));
+      continue;
+    }
+    while (spent + step[2] <= availableXp && buy(slots, step)) {
+      spent += step[2];
+      added.push(step[1]);
     }
   }
   return { deck: { ...deck, slots }, added, spent };

@@ -103,6 +103,7 @@ test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows with
         { answerIndex: 0, labelEn: 'Skip triggers', labelZh: '跳过触发', kind: 'pass', rawTag: 'SkipTriggersButton' },
       ],
     });
+
     const out = await router.decide('g1', 10, mockState(), q, true);
     assert.equal(out.tier, 'L0');
     assert.equal(s1Calls, 0);
@@ -111,6 +112,40 @@ test('DecisionRouter uses L0 (0ms) for single-option and empty fast windows with
       tag: 'Answer',
       contents: { choice: 0, playerId: 'p2', questionVersion: 10 },
     });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('edited preset guidance reaches opening and mulligan user prompts and persists separately', async () => {
+  const dir = makeTempDir();
+  try {
+    const cfg = loadConfig();
+    const memory = new TacticalMemoryStore(dir);
+    const guide = 'Mulligan: find Enchanted Blade.\nSequencing: use Scene first.';
+    const completions: string[][] = [];
+    const system2: System2Client = {
+      provider: 'azure-foundry', modelName: 'mock-s2', isConfigured: true,
+      complete: async (messages) => {
+        completions.push(messages.map((message) => message.content));
+        return {
+          text: completions.length === 1 ? '{"deck_playbook_zh":"找武器"}' : '{"choice_index":1}',
+          usage: null, model: 'mock-s2', latencyMs: 1,
+        };
+      },
+    };
+    const router = new DecisionRouter(cfg, { isEnabled: false, deploymentName: '' }, system2, memory, new DecisionLogger(dir));
+    const decision = await router.decide('guide-game', 10, mockState({ pilotingGuideEn: guide }),
+      makeChoiceQuestion({ category: 'mulligan' }), true);
+    assert.equal(decision.tier, 'L2');
+    assert.equal(completions.length, 2);
+    for (const [system, user] of completions) {
+      assert.ok(user.includes(guide));
+      assert.ok(!system.includes(guide));
+    }
+    const reloaded = new TacticalMemoryStore(dir);
+    assert.equal(reloaded.getOrCreate('guide-game').deckPlaybook, '找武器');
+    assert.ok(reloaded.formatForPrompt('guide-game', true).includes('Scene first.'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

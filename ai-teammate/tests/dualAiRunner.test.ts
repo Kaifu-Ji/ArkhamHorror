@@ -2,6 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getPresetDeck, planUpgrade } from '../src/data/presetDecks.js';
 import { DUAL_AI_PRESET_IDS, hasCampaignUpgrade, modelBill, planCampaignUpgrade, questionGuard } from '../src/dualAiRunner.js';
+
+test('guided presets buy Permanents once without shrinking the 30-card main deck', () => {
+  const zoey = getPresetDeck('zoey-samaras-64403').decklist;
+  const rex = getPresetDeck('rex-murphy-64404').decklist;
+  const count = (deck: typeof rex) => Object.values(deck.slots).reduce((a, b) => a + b, 0);
+  assert.equal(count(zoey), 33);
+  assert.equal(count(rex), 33);
+  const zoeyUpgraded = planUpgrade(zoey, 11);
+  assert.equal(zoeyUpgraded.deck.slots['02158'], 1);
+  assert.equal(count(zoeyUpgraded.deck), count(zoey) + 1);
+  assert.equal(planUpgrade(zoeyUpgraded.deck, 100).deck.slots['02158'], 1);
+  assert.equal(planUpgrade(rex, 4).spent, 0);
+  const rexUpgraded = planUpgrade(rex, 5);
+  assert.equal(rexUpgraded.spent, 5);
+  assert.equal(rexUpgraded.deck.slots['02187'], 1);
+  assert.equal(rexUpgraded.deck.slots['60211'], undefined);
+  assert.equal(rexUpgraded.deck.slots['02108'], 2);
+  assert.equal(count(rexUpgraded.deck), count(rex) + 1);
+  assert.equal(planUpgrade({ ...zoey, id: 'custom-zoey' }, 100).spent, 0);
+});
 import type { RawInvestigator } from '../src/types/arkham.js';
 
 test('upgrades spend within the budget and replace cards without exceeding copy limits', () => {
