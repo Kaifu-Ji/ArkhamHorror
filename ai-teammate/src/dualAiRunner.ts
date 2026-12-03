@@ -12,7 +12,7 @@ import { CardDb, normalizeCardCode } from './data/cardDb.js';
 import { PRESET_DECKS, planUpgrade } from './data/presetDecks.js';
 import { DecisionRouter, type BrainDecisionOutcome } from './brain/decisionRouter.js';
 import { SystemOneClient } from './brain/systemOneClient.js';
-import { createSystem2Client } from './brain/systemTwoClient.js';
+import { createSystem2Client, type CompletionOptions } from './brain/systemTwoClient.js';
 import type { ModelRequestMeter } from './brain/modelRequestMeter.js';
 import { DecisionLogger } from './memory/decisionLogger.js';
 import { TacticalMemoryStore } from './memory/tacticalMemory.js';
@@ -81,7 +81,10 @@ type ModelCall = {
   seat: number; scenario: string; tier: 'L1' | 'L2'; ms: number;
   usage: TokenUsage | null; model?: string; error?: string; finishReason?: string; completionAttempts?: number; timedOutAttempts?: number;
   usd?: number | null;
+  purpose?: CompletionOptions['purpose'];
 };
+
+type HttpAttempt = { type: 'http_attempt'; seat: number; scenario: string; tier: ModelCall['tier'] };
 
 export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
   return Object.fromEntries((['L1', 'L2'] as const).map((tier) => {
@@ -100,6 +103,8 @@ export function modelBill(calls: ModelCall[], provider = 'azure-foundry') {
       timedOutAttempts: rows.reduce((total, c) => total + (c.timedOutAttempts ?? 0), 0),
       missingUsage: rows.length - usage.length, failures: rows.filter((c) => c.error).length,
       cachedReported: usage.filter((u) => u.cachedInputTokens !== undefined).length,
+      logicalCallsByPurpose: tier === 'L2' ? Object.fromEntries(['opening', 'macro', 'tactical', 'unclassified']
+        .map((purpose) => [purpose, rows.filter((c) => (c.purpose ?? 'unclassified') === purpose).length])) : undefined,
     }];
   }));
 }
@@ -179,6 +184,14 @@ function integerFlag(name: string, value: string, max: number) {
   return n;
 }
 
+function localBackend(url: string) {
+  const base = new URL(url);
+  if (!['http:', 'https:'].includes(base.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname) || base.port === '3110') {
+    throw new Error('Dual-AI runner requires a loopback Arkham web backend distinct from port 3110');
+  }
+  return base;
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     difficulty: { type: 'string', default: 'Standard' },
@@ -189,6 +202,8 @@ async function main() {
     'seat-2': { type: 'string', default: DUAL_AI_PRESET_IDS[1] },
     'docker-stats': { type: 'boolean', default: false },
     resume: { type: 'string' },
+    'retire-run': { type: 'string' },
+    'retire-game': { type: 'string' },
     'budget-file': { type: 'string' },
     'max-usd': { type: 'string', default: '10' },
     'min-remaining-usd': { type: 'string', default: '0' },
@@ -202,6 +217,45 @@ async function main() {
       throw new Error('Dual-AI run must stay under ai-teammate/data');
     }
   };
+  if (values['retire-run'] || values['retire-game']) {
+    if (resumeDir || !values['retire-run'] || !values['retire-game'] || !values['budget-file']) {
+      throw new Error('Retirement requires --retire-run, --retire-game and --budget-file without --resume');
+    }
+    const dir = path.resolve(values['retire-run']);
+    const ledger = path.resolve(values['budget-file']);
+    assertRunDir(dir);
+    if (path.relative(storage, path.dirname(ledger)) !== '' || !path.basename(ledger).endsWith('.json') || !existsSync(ledger)) {
+      throw new Error('Retirement requires an existing shared budget ledger directly under the local data directory');
+    }
+    const checkpoint = path.join(dir, 'checkpoint');
+    if (!existsSync(`${checkpoint}.json`)) throw new Error('No checkpoint in requested run directory');
+    const releaseRun = claimRunner(checkpoint);
+    try {
+      const prior: RunCheckpoint = JSON.parse(readFileSync(`${checkpoint}.json`, 'utf8'));
+      if (prior.ended || !prior.joined || prior.gameId !== values['retire-game'] || prior.budgetFile !== ledger || prior.maxUsd == null ||
+          path.basename(dir) !== `dual-ai-${prior.id}` || (prior.pending && Date.now() - prior.pending.sentAt < 31_000)) {
+        throw new Error('Retirement requires the exact stopped, unfinished game and its original shared ledger');
+      }
+      const releaseLedger = claimRunner(ledger);
+      try {
+        const base = localBackend(prior.backend);
+        const response = await fetch(new URL(`/api/v1/arkham/games/${encodeURIComponent(prior.gameId)}/spectate`, base), {
+          signal: AbortSignal.timeout(10_000), redirect: 'error',
+        });
+        if (!response.ok) throw new Error(`Cannot verify unfinished game: HTTP ${response.status}`);
+        const result = await response.json() as { game?: Pick<RawGame, 'id' | 'gameState'> };
+        if (result.game?.id !== prior.gameId || result.game.gameState?.tag !== 'IsActive') throw new Error('Game is not an active unfinished campaign');
+        const budget = openCampaignBudget(ledger, prior.maxUsd);
+        budget.retireRun(prior.id, prior.gameId);
+        console.log(`[dual-ai] Retired ${prior.gameId} without releasing spend: ${JSON.stringify(budget.totals)}`);
+      } finally {
+        releaseLedger();
+      }
+    } finally {
+      releaseRun();
+    }
+    return;
+  }
   if (resumeDir) {
     assertRunDir(resumeDir);
     if (!existsSync(path.join(resumeDir, 'checkpoint.json'))) throw new Error('No checkpoint in requested run directory');
@@ -221,10 +275,7 @@ async function main() {
   const seconds = values['max-seconds'] ? integerFlag('max-seconds', values['max-seconds'], 7200) : prior?.seconds ?? 1800;
   const maxSteps = prior?.maxSteps ?? integerFlag('max-steps', values['max-steps'], 2000);
   const backend = prior?.backend ?? (process.env.ARKHAM_BACKEND_URL || 'http://localhost:3080');
-  const base = new URL(backend);
-  if (!['http:', 'https:'].includes(base.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname) || base.port === '3110') {
-    throw new Error('Dual-AI runner requires a loopback Arkham web backend distinct from port 3110');
-  }
+  const base = localBackend(backend);
   if (!['azure-foundry', 'deepseek'].includes(cfg.system2.provider)) throw new Error('Dual-AI runner supports Azure Foundry and DeepSeek System 2');
   const started = performance.now();
   const remainingMs = seconds * 1000 - (prior?.activeMs ?? 0);
@@ -275,9 +326,10 @@ async function main() {
     cardsEnPath: cfg.cardsEnPath, cardsZhPath: cfg.cardsZhPath,
     localesEnDir: cfg.localesEnDir, localesZhDir: cfg.localesZhDir,
   });
-  const events = readEvents<({ type: 'model' } & ModelCall) | ({ type: 'decision' } & Decision) | { type: 'compute' }>(eventFile);
+  const events = readEvents<({ type: 'model' } & ModelCall) | ({ type: 'decision' } & Decision) | HttpAttempt | { type: 'compute' }>(eventFile);
   const calls: ModelCall[] = events.filter((event) => event.type === 'model');
   const decisions: Decision[] = events.filter((event) => event.type === 'decision');
+  const httpAttempts = events.filter((event) => event.type === 'http_attempt');
   let spectatorSocket: WebSocket | undefined;
   let gameId = cp.gameId;
   let scenario = cp.scenario;
@@ -293,7 +345,7 @@ async function main() {
   let status = 'stopped';
   let failure: string | undefined;
   let budgetFailure: unknown;
-  const meter = (tier: ModelCall['tier']): ModelRequestMeter => (body, maxOutputTokens) => {
+  const meter = (seat: number, tier: ModelCall['tier']): ModelRequestMeter => (body, maxOutputTokens) => {
     const protect = <T>(run: () => T): T => {
       if (budgetFailure) throw budgetFailure;
       try { return run(); } catch (error) {
@@ -303,6 +355,8 @@ async function main() {
     };
     const bounds = { inputTokens: Buffer.byteLength(body) + 4096, outputTokens: maxOutputTokens };
     const settle = protect(() => budget.reserve(Math.ceil(billedMicros(tier, cfg.system2.provider, bounds, true))));
+    httpAttempts.push({ type: 'http_attempt', seat, scenario, tier });
+    log('http_attempt', { seat, scenario, tier });
     return (usage) => protect(() => settle(usage ? Math.ceil(billedMicros(tier, cfg.system2.provider, usage, true)) : null));
   };
 
@@ -324,7 +378,7 @@ async function main() {
   );
 
   async function measure<T extends Pick<ModelCall, 'usage' | 'finishReason' | 'completionAttempts' | 'timedOutAttempts'> & { model: string }>(
-    seat: number, tier: ModelCall['tier'], run: () => Promise<T>,
+    seat: number, tier: ModelCall['tier'], run: () => Promise<T>, purpose?: ModelCall['purpose'],
   ) {
     deadline.throwIfAborted();
     const t = performance.now();
@@ -340,7 +394,7 @@ async function main() {
     } finally {
       const { usage = null, model, finishReason, completionAttempts, timedOutAttempts } = response ?? {};
       const usd = usage ? billedMicros(tier, cfg.system2.provider, usage, deepseekPeak(date)) / 1e6 : null;
-      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, timedOutAttempts, usd, ms: performance.now() - t, error };
+      const entry = { seat, scenario, tier, usage, model, finishReason, completionAttempts, timedOutAttempts, purpose, usd, ms: performance.now() - t, error };
       calls.push(entry);
       log('model', entry);
     }
@@ -349,8 +403,8 @@ async function main() {
   const roundMemory = new TacticalMemoryStore(path.join(dir, 'round-assessment'));
   const seats = presets.map((preset, n) => {
     const name = `${accountPrefix}_${id}_${n + 1}`;
-    const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }), meter('L1'));
-    const system2 = createSystem2Client(cfg.system2, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L2', status: 429 }), meter('L2'));
+    const system1 = new SystemOneClient(cfg.system1, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L1', status: 429 }), meter(n + 1, 'L1'));
+    const system2 = createSystem2Client(cfg.system2, deadline, () => log('throttle', { scenario, seat: n + 1, tier: 'L2', status: 429 }), meter(n + 1, 'L2'));
     if (!system1.isEnabled || !system2.isConfigured) throw new Error('Both live model deployments must be configured');
     const memory = new TacticalMemoryStore(path.join(dir, `seat-${n + 1}`));
     return {
@@ -363,7 +417,7 @@ async function main() {
         evaluateChoice: (input) => measure(n + 1, 'L1', () => system1.evaluateChoice(input)),
       }, {
         provider: system2.provider, modelName: system2.modelName, isConfigured: system2.isConfigured,
-        complete: (messages, options) => measure(n + 1, 'L2', () => system2.complete(messages, options)),
+        complete: (messages, options) => measure(n + 1, 'L2', () => system2.complete(messages, options), options?.purpose),
       }, memory, new DecisionLogger(path.join(dir, `seat-${n + 1}`)), roundMemory),
     };
   });
@@ -549,8 +603,7 @@ async function main() {
         seat.xpSpent += upgrade.spent;
       } else {
         if (question.kind === 'unsupported') throw new Error(`Seat ${seat.n}: ${question.reasonZh}`);
-        const state = serializeGameState(game, seat.playerId, db, seat.deck);
-        state.roundHint = Math.max(1, game.roundCount ?? rounds);
+        const state = serializeGameState(game, seat.playerId, db, seat.deck, Math.max(1, rounds));
         const selected = question.kind === 'deck' ? {
           tier: 'L0' as const, answerPayload: question.buildAnswer(seat.deck),
           selectedLabelZh: seat.preset.investigatorNameZh, reasoningZh: seat.preset.summaryZh, escalationReason: null,
@@ -576,10 +629,6 @@ async function main() {
         recordIntent(event, addsUpgradeStep);
         await seat.api.submitAnswerHttp(gameId, selected.answerPayload);
         if (addsUpgradeStep) upgradesRequested.add(scenario);
-        if (selected.escalationReason === 'start_of_turn_3_action_planning') {
-          const plan = seat.memory.getOrCreate(ownMemory).activeTurnPlan;
-          if (plan) sync(seat.n, plan);
-        }
         if ('chatCalloutZh' in selected && selected.chatCalloutZh) sync(seat.n, selected.chatCalloutZh);
         if (isMeaningfulAction({ rawTag: question.rawTag, category: question.category, labelZh: selected.selectedLabelZh })) {
           seat.narrator.recordMeaningfulAction({ ...game, id: ownMemory }, seat.playerId, db, selected.selectedLabelZh, selected.tier);
@@ -605,6 +654,8 @@ async function main() {
       n ?? 'both', {
         decisions: decisionStats(decisions.filter((d) => (!code || d.scenario === code) && (!n || d.seat === n))),
         models: modelBill(calls.filter((d) => (!code || d.scenario === code) && (!n || d.seat === n)), cfg.system2.provider),
+        httpAttempts: Object.fromEntries(['L1', 'L2'].map((tier) => [tier, httpAttempts
+          .filter((d) => d.tier === tier && (!code || d.scenario === code) && (!n || d.seat === n)).length])),
       },
     ]))]));
     writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({

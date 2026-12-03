@@ -13,6 +13,8 @@ import type {
 export class TacticalMemoryStore {
   private readonly dir: string;
   private cache = new Map<string, TacticalMemory>();
+  private boardVersions = new Map<string, string>();
+  private planningRounds = new Set<string>();
 
   constructor(dataDir: string) {
     this.dir = path.join(dataDir, 'memory');
@@ -118,10 +120,11 @@ export class TacticalMemoryStore {
     this.save(mem);
   }
 
-  setActiveTurnPlan(gameId: string, plan: string, round: number): TacticalMemory {
+  setActiveTurnPlan(gameId: string, plan: string, round: number, boardKey?: string): TacticalMemory {
     const mem = this.getOrCreate(gameId);
     mem.activeTurnPlan = plan.trim();
     mem.activeTurnPlanRound = round;
+    mem.activeTurnPlanBoardKey = boardKey;
     this.save(mem);
     return mem;
   }
@@ -231,15 +234,33 @@ export class TacticalMemoryStore {
     this.save(mem);
   }
 
-  formatRoundPriority(gameId: string, boardKey: string | undefined): string {
-    if (!boardKey) return '';
+  observeBoard(gameId: string, version: string) {
+    this.boardVersions.set(gameId, version);
+  }
+
+  isCurrentBoard(gameId: string, version: string) {
+    return this.boardVersions.get(gameId) === version;
+  }
+
+  startRoundFlight(gameId: string) {
+    if (this.planningRounds.has(gameId)) return false;
+    this.planningRounds.add(gameId);
+    return true;
+  }
+
+  finishRoundFlight(gameId: string) {
+    this.planningRounds.delete(gameId);
+  }
+
+  formatRoundPriority(gameId: string, key: string | undefined): string {
+    if (!key) return '';
     const assessment = this.getOrCreate(gameId).roundAssessment;
-    const plan = assessment?.boardKey === boardKey ? assessment.priority : undefined;
-    return plan ? `Round priorities (use current facts if they changed): ${plan.situationBrief}\n` +
+    const plan = assessment?.key === key ? assessment.priority : undefined;
+    return plan ? `Shared round claims (provisional; current observed facts override): ${plan.situationBrief}\n` +
       plan.priorities.map((goal, i) => `P${i + 1}: ${goal}`).join('\n') + `\nResign policy: ${plan.resignPolicy}` : '';
   }
 
-  formatForPrompt(gameId: string, compact = false): string {
+  formatForPrompt(gameId: string, compact = false, round?: number, partnerCanAct = true, boardKey?: string): string {
     const mem = this.getOrCreate(gameId);
     const activeAgreements = mem.agreements.filter((a) => a.active);
     const parts: string[] = [];
@@ -257,23 +278,25 @@ export class TacticalMemoryStore {
         ? `Preset piloting: ${mem.pilotingGuideEn.split('\n').slice(0, 3).join(' ').slice(0, 480)}`
         : `## Preset piloting guide (apply only to cards and options actually available)\n${mem.pilotingGuideEn}`);
     }
-    if (mem.activeTurnPlan) {
-      parts.push(`【本回合行动计划】${mem.activeTurnPlan}`);
+    if (mem.activeTurnPlan && (round === undefined || mem.activeTurnPlanRound === round) &&
+        (!mem.activeTurnPlanBoardKey || boardKey === mem.activeTurnPlanBoardKey)) {
+      parts.push(`【暂定行动计划；仅在当前盘面仍允许时执行】${mem.activeTurnPlan}`);
     }
     if (activeAgreements.length > 0) {
       parts.push(
         `【与人类队友的战术约定（高优先级遵守）】\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
       );
     }
-    if (!compact && mem.chatHistory.length > 0) {
-      const recentChat = mem.chatHistory
+    const availableChat = partnerCanAct ? mem.chatHistory : mem.chatHistory.filter((message) => !message.fromAiPartner);
+    if (!compact && availableChat.length > 0) {
+      const recentChat = availableChat
         .slice(-6)
         .map((m) => `${m.role === 'user' ? '队友' : m.role === 'assistant' ? '我(AI)' : '系统'}：${m.content}`)
         .join('\n');
       parts.push(`【近期对话】\n${recentChat}`);
     }
     if (compact) {
-      const partnerUpdates = mem.chatHistory.filter((message) => message.fromAiPartner).slice(-2);
+      const partnerUpdates = availableChat.filter((message) => message.fromAiPartner).slice(-2);
       if (partnerUpdates.length) {
         parts.push(`【AI 队友动态】\n${partnerUpdates.map((message) => message.content.slice(0, 180)).join('\n')}`);
       }

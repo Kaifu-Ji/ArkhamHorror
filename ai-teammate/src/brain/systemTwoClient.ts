@@ -82,6 +82,7 @@ export interface CompletionOptions {
   jsonMode?: boolean;
   maxTokens?: number;
   quick?: boolean;
+  purpose?: 'opening' | 'macro' | 'tactical';
 }
 
 export interface System2Response {

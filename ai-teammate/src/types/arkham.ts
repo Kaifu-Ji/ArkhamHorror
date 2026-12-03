@@ -153,6 +153,7 @@ export interface RawTreachery {
 
 export interface RawAgenda {
   id: string;
+  deckId?: number;
   doom?: number;
   tokens?: TokenMap;
   flipped?: boolean;
@@ -250,7 +251,7 @@ export interface RawScenario {
   encounterDeck?: RawCardContents[];
   encounterDecks?: Record<string, unknown>;
   actStack?: Record<string, RawCard[]>;
-  agendaStack?: Record<string, RawCard[]>;
+  agendaStack?: Record<string, RawCard[]> | Array<[number, RawCard[]]>;
 }
 
 export interface RawGame {

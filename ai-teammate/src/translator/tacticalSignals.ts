@@ -21,6 +21,14 @@ export const isEngaged = (enemy: RawEnemy, inv: RawInvestigator) =>
   enemy.engagedInvestigators?.includes(inv.id) || inv.engagedEnemies?.includes(enemy.id) ||
   (enemy.placement?.tag === 'InThreatArea' && enemy.placement.contents === inv.id);
 
+export function enemyLocationId(game: RawGame, enemy: RawEnemy): string | null {
+  const { tag, contents } = enemy.placement ?? {};
+  if (typeof contents !== 'string') return null;
+  if (tag === 'AtLocation') return contents;
+  if (tag === 'InThreatArea') return investigatorLocationId(game.investigators[contents]);
+  return null;
+}
+
 export function modifierTypes(modifiers: unknown[] | undefined) {
   return (modifiers ?? []).flatMap((modifier) => {
     if (typeof modifier !== 'object' || !modifier) return [];
@@ -52,14 +60,31 @@ function remaining(total: number, used: number) {
   return Math.max(0, total - used);
 }
 
+export function attackCapacity(game: RawGame, inv: RawInvestigator, db: CardDb) {
+  const selfHealth = remaining(inv.health, tokenCount(inv.tokens, 'Damage') + (inv.assignedHealthDamage ?? 0));
+  const selfSanity = remaining(inv.sanity, tokenCount(inv.tokens, 'Horror') + (inv.assignedSanityDamage ?? 0));
+  let health = selfHealth, sanity = selfSanity;
+  let uncertain = modifierTypes(inv.modifiers).some(({ tag }) => /^(?:HealthModifier|SanityModifier|DamageTaken|HorrorTaken|CannotBeDamaged|MayIgnoreAttacksOfOpportunity)/.test(tag))
+    || inv.form?.tag === 'TransfiguredForm';
+  for (const asset of controlledAssets(game, inv)) {
+    const card = db.getCardEn(asset.cardCode);
+    if (/\bdirect (?:damage|horror)\b|\bcannot be assigned\b/i.test(card?.text ?? '')) {
+      uncertain = true;
+      continue;
+    }
+    health += remaining(asset.modifiedHealth ?? asset.health ?? card?.health ?? 0, tokenCount(asset.tokens, 'Damage'));
+    sanity += remaining(asset.modifiedSanity ?? asset.sanity ?? card?.sanity ?? 0, tokenCount(asset.tokens, 'Horror'));
+  }
+  return { selfHealth, selfSanity, health, sanity, uncertain };
+}
+
 export function attackRisk(game: RawGame, inv: RawInvestigator, db: CardDb, opportunity: boolean, action?: string) {
   const mods = modifierTypes(inv.modifiers);
   if (opportunity && mods.some(({ tag, contents }) => tag === 'IgnoreAttacksOfOpportunity' ||
       tag === 'ActionDoesNotCauseAttacksOfOpportunity' && typeof contents === 'string' && contents.toLowerCase() === action)) return null;
   const loc = investigatorLocationId(inv);
   let damage = 0, horror = 0, hunters = 0, count = 0;
-  let uncertain = mods.some(({ tag }) => /^(?:HealthModifier|SanityModifier|DamageTaken|HorrorTaken|CannotBeDamaged|MayIgnoreAttacksOfOpportunity)/.test(tag))
-    || inv.form?.tag === 'TransfiguredForm';
+  let uncertain = false;
   for (const enemy of Object.values(game.enemies)) {
     if (enemy.exhausted !== false || !isLiveEnemy(enemy)) continue;
     const enemyMods = modifierTypes(enemy.modifiers);
@@ -82,19 +107,44 @@ export function attackRisk(game: RawGame, inv: RawInvestigator, db: CardDb, oppo
     uncertain ||= d == null || h == null || enemyMods.some(({ tag }) => /DamageDealt|HorrorDealt/.test(tag));
   }
   if (!count) return null;
-  let health = remaining(inv.health, tokenCount(inv.tokens, 'Damage') + (inv.assignedHealthDamage ?? 0));
-  let sanity = remaining(inv.sanity, tokenCount(inv.tokens, 'Horror') + (inv.assignedSanityDamage ?? 0));
-  for (const asset of controlledAssets(game, inv)) {
-    const card = db.getCardEn(asset.cardCode);
-    if (/\bdirect (?:damage|horror)\b|\bcannot be assigned\b/i.test(card?.text ?? '')) {
-      uncertain = true;
-      continue;
-    }
-    health += remaining(asset.modifiedHealth ?? asset.health ?? card?.health ?? 0, tokenCount(asset.tokens, 'Damage'));
-    sanity += remaining(asset.modifiedSanity ?? asset.sanity ?? card?.sanity ?? 0, tokenCount(asset.tokens, 'Horror'));
-  }
+  const { health, sanity, uncertain: uncertainSoak } = attackCapacity(game, inv, db);
+  uncertain ||= uncertainSoak;
   const capacityReached = damage >= health || horror >= sanity;
   return { damage, horror, health, sanity, hunters, uncertain, capacityReached, lethal: !uncertain && capacityReached };
+}
+
+// Project one normal attack per ready enemy in that Enemy phase; movement, Prey,
+// group targeting, and forced effects can change which ones actually land.
+export function locationPressure(game: RawGame, inv: RawInvestigator, db: CardDb, destination: string) {
+  const capacity = attackCapacity(game, inv, db);
+  let damage = 0, horror = 0, possibleDamage = 0, possibleHorror = 0, count = 0, hunters = 0, unknown = 0;
+  for (const enemy of Object.values(game.enemies)) {
+    if (!isLiveEnemy(enemy) || enemy.exhausted !== false) continue;
+    const mods = modifierTypes(enemy.modifiers);
+    if (mods.some(({ tag }) => tag === 'CannotAttack')) continue;
+    const card = db.getCardEn(enemy.cardCode);
+    const keywords = (card?.text ?? '').split('\n', 1)[0];
+    const from = enemyLocationId(game, enemy);
+    const engaged = isEngaged(enemy, inv);
+    const withOther = Object.values(game.investigators).some((other) =>
+      other.id !== inv.id && isInPlay(other) && isEngaged(enemy, other));
+    const hunter = !engaged && !withOther && !!from && from !== destination &&
+      /\bHunter\b/i.test(keywords) && !!game.locations[from]?.connectedLocations?.includes(destination);
+    if (!engaged && (withOther || from !== destination && !hunter || /\bAloof\b/i.test(keywords))) continue;
+    count++;
+    const d = enemy.healthDamage ?? card?.enemy_damage;
+    const h = enemy.sanityDamage ?? card?.enemy_horror;
+    if (d == null || h == null || mods.some(({ tag }) => /DamageDealt|HorrorDealt/.test(tag))) unknown++;
+    if (engaged) {
+      damage += d ?? 0;
+      horror += h ?? 0;
+    }
+    if (hunter) hunters++;
+    possibleDamage += d ?? 0;
+    possibleHorror += h ?? 0;
+  }
+  const dangerous = count > 0 && (possibleDamage >= capacity.health || possibleHorror >= capacity.sanity);
+  return { ...capacity, damage, horror, possibleDamage, possibleHorror, count, hunters, unknown, dangerous };
 }
 
 const numericFaces: Record<string, number> = {

@@ -12,7 +12,7 @@ import type {
 } from '../types/arkham.js';
 import { CardDb, cleanCardText, normalizeCardCode, type CardEntry } from '../data/cardDb.js';
 import { tokenCount } from './tokens.js';
-import { attackRisk, baseActionOdds, investigatorLocationId, isEngaged, isInPlay, testOdds, unwrapCardContents } from './tacticalSignals.js';
+import { attackCapacity, attackRisk, baseActionOdds, enemyLocationId, investigatorLocationId, isEngaged, isInPlay, isLiveEnemy, locationPressure, testOdds, unwrapCardContents } from './tacticalSignals.js';
 
 export type QuestionCategory =
   | 'deck'
@@ -22,6 +22,7 @@ export type QuestionCategory =
   | 'reaction_window'
   | 'skill_commit'
   | 'action_turn'
+  | 'turn_order'
   | 'damage_horror'
   | 'mulligan'
   | 'amounts'
@@ -55,6 +56,7 @@ export interface FormattedOption {
   rawTag: string;
   opportunityAttack?: boolean;
   lethalOpportunityAttack?: boolean;
+  highConsequence?: boolean;
   earlyResign?: boolean;
   noBenefitCommit?: boolean;
 }
@@ -782,6 +784,18 @@ function provokingAction(msg: RawMessage, investigatorId: string, designator?: s
   return undefined;
 }
 
+function explicitActionCost(cost: unknown): number | undefined {
+  if (!cost || typeof cost !== 'object' || !('tag' in cost)) return undefined;
+  if (cost.tag === 'Free') return 0;
+  if (!('contents' in cost)) return undefined;
+  if (cost.tag === 'ActionCost' && typeof cost.contents === 'number') return cost.contents;
+  if (cost.tag === 'Costs' && Array.isArray(cost.contents)) {
+    const known = cost.contents.map(explicitActionCost).filter((n): n is number => n !== undefined);
+    return known.length ? known.reduce((a, b) => a + b, 0) : undefined;
+  }
+  return undefined;
+}
+
 function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame, inv: RawInvestigator, db: CardDb) {
   const add = (en: string, zh: string) => {
     option.labelEn += ` [${en}]`;
@@ -799,24 +813,63 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
     }
   }
   const actions = extractAbilityActions(msg.ability?.type?.actions, 'en').map((a) => a.toLowerCase());
+  const source = msg.ability?.source;
+  const selfLocation = investigatorLocationId(inv);
+  const actionCost = explicitActionCost(msg.ability?.type?.cost);
   if ((actions.includes('resign') || designator?.toLowerCase() === 'resign') && Object.keys(game.acts).length) {
     option.earlyResign = true;
     add('EARLY RESIGN: ends your contribution before Act completion and may lose the scenario or campaign; prefer progress unless defeat is unavoidable or the clock is effectively out',
       '提前撤退：在场景目标完成前退出，可能导致剧本或战役败北；除非无法避免败退或时间已耗尽，否则优先推进');
   }
-  const fight = /^FightLabel/.test(msg.tag) || /^Fight\b/.test(option.labelEn);
-  const evade = /^EvadeLabel/.test(msg.tag);
+  const fight = actions.includes('fight') || designator?.toLowerCase() === 'fight' || /^FightLabel/.test(msg.tag) || /^Fight\b/.test(option.labelEn);
+  const evade = actions.includes('evade') || designator?.toLowerCase() === 'evade' || /^EvadeLabel/.test(msg.tag);
+  const engage = actions.includes('engage') || /^EngageLabel/.test(msg.tag);
+  const move = actions.includes('move') || action === 'move';
   const locId = msg.target?.tag === 'LocationTarget' && typeof msg.target.contents === 'string'
-    ? msg.target.contents : investigatorLocationId(inv);
+    ? msg.target.contents : (move || actions.includes('investigate')) && source?.tag === 'LocationSource' && typeof source.contents === 'string'
+      ? source.contents : selfLocation;
   const location = locId ? game.locations[locId] : undefined;
-  const enemyId = msg.enemyId ?? (msg.target?.tag === 'EnemyTarget' && typeof msg.target.contents === 'string' ? msg.target.contents : undefined);
-  const enemy = enemyId ? game.enemies[enemyId] : undefined;
-  if (fight && enemy) {
-    const teammates = Object.values(game.investigators).filter((other) => other.id !== inv.id && isInPlay(other) && isEngaged(enemy, other));
-    if (teammates.length) add(
-      `FRIENDLY FIRE ON MISS: this attack can damage ${teammates.map((other) => db.getCardNameEn(other.cardCode)).join(', ')}; engage first if safe`,
-      `未命中可能误伤 ${teammates.map((other) => db.getCardNameZh(other.cardCode)).join('、')}；安全时先接战`,
+  const enemyTarget = msg.target ?? msg.ability?.target;
+  const enemyId = msg.enemyId ?? (enemyTarget?.tag === 'EnemyTarget' && typeof enemyTarget.contents === 'string' ? enemyTarget.contents
+    : source?.tag === 'EnemySource' && typeof source.contents === 'string' ? source.contents : undefined);
+  const matchedEnemy = enemyId ? game.enemies[enemyId] : undefined;
+  const enemy = matchedEnemy && isLiveEnemy(matchedEnemy) ? matchedEnemy : undefined;
+  if (fight || evade || engage) {
+    const local = enemy || !selfLocation ? [] : Object.values(game.enemies).filter((e) =>
+      isLiveEnemy(e) && enemyLocationId(game, e) === selfLocation);
+    if (!enemy) add(
+      `target not yet locked; visible local enemies: ${local.map((e) => db.getCardNameEn(e.cardCode)).join(', ') || 'none'}; do not assume any other target unless the ability grants reach`,
+      `目标尚未锁定；同格可见敌人：${local.map((e) => db.getCardNameZh(e.cardCode)).join('、') || '无'}；额外范围取决于能力`,
     );
+    if (fight) {
+      for (const target of enemy ? [enemy] : local) {
+        const teammates = Object.values(game.investigators).filter((other) =>
+          other.id !== inv.id && isInPlay(other) && isEngaged(target, other));
+        if (!teammates.length) continue;
+        const allies = teammates.map((other) => {
+          const cap = attackCapacity(game, other, db);
+          return `${db.getCardNameEn(other.cardCode)} (${cap.selfHealth} personal HP, up to ${cap.health} with soak)`;
+        });
+        option.highConsequence ||= Boolean(enemy || local.length === 1);
+        add(`FRIENDLY FIRE ON MISS against ${db.getCardNameEn(target.cardCode)}: a missed attack can damage ${allies.join(', ')}; compare safe Engage, testless/ranged effects or a reliable kill`,
+          `未命中 ${db.getCardNameZh(target.cardCode)} 可能误伤 ${teammates.map((other) => db.getCardNameZh(other.cardCode)).join('、')}；比较先接战、免检或可靠斩杀`);
+      }
+    }
+  }
+  if (move && locId && locId !== selfLocation && location) {
+    const pressure = locationPressure(game, inv, db, locId);
+    const remaining = actionCost === undefined ? undefined : Math.max(0, (inv.remainingActions ?? 0) - actionCost);
+    const exit = location.revealed && /\bResign\./i.test(db.getCardTextEn(location.cardCode, false));
+    if (pressure.count) {
+      option.highConsequence ||= pressure.dangerous;
+      add(`${pressure.dangerous ? 'POTENTIALLY LETHAL ENTRY' : 'Destination pressure'}: ${pressure.count} ready enemy(s)${pressure.hunters ? ` incl. ${pressure.hunters} possible Hunter(s)` : ''}; ${pressure.damage}/${pressure.horror} damage/horror from carried engagements, up to ${pressure.possibleDamage}/${pressure.possibleHorror} in Enemy phase if all attack${pressure.unknown ? ' before unknown attack values/modifiers' : ''}. Personal HP/sanity ${pressure.selfHealth}/${pressure.selfSanity} vs up to ${pressure.health}/${pressure.sanity} with assignable soak; no soak for direct harm`,
+        `${pressure.dangerous ? '进场可能致命' : '目的地压力'}：${pressure.count} 只就绪敌人；若全部攻击，敌方阶段估计累计 ${pressure.possibleDamage} 伤害/${pressure.possibleHorror} 恐惧；本人余 ${pressure.selfHealth} 血/${pressure.selfSanity} 智`);
+    }
+    if (exit) {
+          const short = remaining !== undefined && remaining < 1;
+      add(`printed Resign here, not confirmed legal${remaining === undefined ? '' : `; ${remaining} actions after move at shown cost`}${short ? '; no action left for a normal Resign this turn' : ''}`,
+        `该地点印有撤退，仍需引擎确认${remaining === undefined ? '' : `；移动后余 ${remaining} 动`}${short ? '，本回合无普通撤退动作' : ''}`);
+    }
   }
   const investigate = action === 'investigate' || actions.includes('investigate') || /^Investigate(?:Label)?\b/.test(msg.tag)
     || /^(?:Investigate\b|\[Investigate\])/.test(option.labelEn);
@@ -1310,11 +1363,13 @@ export function formatQuestion(
   const promptEnParts: string[] = [];
   const promptZhParts: string[] = [];
   let sourceCardEn: string | null = null;
+  let turnOrder = false;
   let curr: RawQuestion = question;
 
   for (let depth = 0; depth < 8; depth++) {
     if (curr.tag === 'QuestionLabel' && curr.question) {
       if (curr.label) {
+        turnOrder ||= curr.label === '$label.choosePlayerToTakeTurn';
         promptEnParts.push(db.translateI18nEn(curr.label));
         promptZhParts.push(db.translateI18nZh(curr.label));
       }
@@ -1476,7 +1531,7 @@ export function formatQuestion(
     return {
       kind: 'choice',
       rawTag: curr.tag,
-      category: classifyQuestionCategory(curr.tag, options, promptEn, game),
+      category: turnOrder ? 'turn_order' : classifyQuestionCategory(curr.tag, options, promptEn, game),
       promptEn,
       promptZh,
       sourceCardEn,

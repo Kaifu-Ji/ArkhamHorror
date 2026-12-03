@@ -52,6 +52,7 @@ interface BudgetState {
   pending: number;
   cap: number;
   runs: string[];
+  retired?: Array<{ id: string; gameId: string; at: string }>;
 }
 
 export function openCampaignBudget(file: string, maxUsd: number) {
@@ -61,7 +62,12 @@ export function openCampaignBudget(file: string, maxUsd: number) {
     ? JSON.parse(readFileSync(file, 'utf8'))
     : { known: 0, uncertain: 0, pending: 0, cap, runs: [] };
   if (![state.known, state.uncertain, state.pending].every((n) => Number.isSafeInteger(n) && n >= 0) ||
-      state.cap !== cap || !Array.isArray(state.runs)) {
+      state.cap !== cap || !Array.isArray(state.runs) || state.runs.some((id) => typeof id !== 'string') ||
+      new Set(state.runs).size !== state.runs.length ||
+      (state.retired !== undefined && (!Array.isArray(state.retired) || state.retired.length > 2 ||
+        state.retired.some((entry) => !entry || !state.runs.includes(entry.id) ||
+          typeof entry.gameId !== 'string' || typeof entry.at !== 'string') ||
+        new Set(state.retired.map((entry) => entry.id)).size !== state.retired.length))) {
     throw new Error('Invalid budget checkpoint');
   }
   const save = () => writeCheckpoint(file, state);
@@ -70,14 +76,25 @@ export function openCampaignBudget(file: string, maxUsd: number) {
   save();
   return {
     startRun(id: string, limit: number, minRemainingUsd: number) {
+      if (state.retired?.some((entry) => entry.id === id)) throw new Error('Retired campaign cannot resume');
       if (state.runs.includes(id)) return;
-      if (state.runs.length >= limit) throw new Error(`Campaign start cap of ${limit} reached`);
+      if (state.runs.length - (state.retired?.length ?? 0) >= limit) throw new Error(`Campaign start cap of ${limit} reached`);
       if (!Number.isFinite(minRemainingUsd) || minRemainingUsd < 0 ||
           state.known + state.uncertain + state.pending >= cap ||
           state.known + state.uncertain + state.pending + Math.ceil(minRemainingUsd * 1e6) > cap) {
         throw new Error('API budget cap: insufficient balance for a new campaign');
       }
       state.runs.push(id);
+      save();
+    },
+    retireRun(id: string, gameId: string) {
+      if (!state.runs.includes(id)) throw new Error('Retired campaign must already belong to this budget');
+      const retired = state.retired ??= [];
+      if (retired.some((entry) => entry.id === id && entry.gameId === gameId)) return;
+      if (retired.length >= 2 || retired.some((entry) => entry.id === id || entry.gameId === gameId)) {
+        throw new Error('Replacement allowance exhausted or conflicting retirement');
+      }
+      retired.push({ id, gameId, at: new Date().toISOString() });
       save();
     },
     reserve(maxMicros: number) {
@@ -94,7 +111,8 @@ export function openCampaignBudget(file: string, maxUsd: number) {
       };
     },
     get totals() {
-      return { authorizedUsd: state.known / 1e6, uncertainUsd: (state.uncertain + state.pending) / 1e6, capUsd: cap / 1e6, runs: state.runs.length };
+      return { authorizedUsd: state.known / 1e6, uncertainUsd: (state.uncertain + state.pending) / 1e6, capUsd: cap / 1e6,
+        runs: state.runs.length, retiredRuns: state.retired?.length ?? 0 };
     },
   };
 }

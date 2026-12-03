@@ -69,7 +69,7 @@ function makeChoiceQuestion(
   };
 }
 
-test('one public round assessment reaches both seats and refreshes only on a new round or board change', async () => {
+test('one L2 reply chooses the first action and supplies shared claims to both seats', async () => {
   const dir = makeTempDir();
   try {
     const config = loadConfig();
@@ -89,14 +89,14 @@ test('one public round assessment reaches both seats and refreshes only on a new
     };
     const l2: System2Client = {
       provider: 'azure-foundry', modelName: 'terra', isConfigured: true,
-      complete: async (messages) => {
+      complete: async (messages, options) => {
         const prompt = messages.find((m) => m.role === 'user')?.content ?? '';
-        const assessment = prompt.startsWith('Live Enemies');
-        if (assessment) assessments++;
-        else l2Prompt = prompt;
-        return { provider: 'azure-foundry', model: 'terra', latencyMs: 1, usage: null, text: JSON.stringify(assessment
-          ? { situationBrief: `Public board ${assessments}`, priorities: ['Search', 'Guard', 'Prepare'], resignPolicy: 'DO_NOT_RESIGN' }
-          : { choice_index: 0 }) };
+        if (options?.purpose === 'macro') assessments++;
+        l2Prompt = prompt;
+        return { provider: 'azure-foundry', model: 'terra', latencyMs: 1, usage: null, text: JSON.stringify({
+          choice_index: 0, round_claims: { situationBrief: `Public board ${assessments}`,
+            priorities: ['Search', 'Guard', 'Prepare'], resignPolicy: 'DO_NOT_RESIGN' },
+        }) };
       },
     };
     const router = (seat: string) => {
@@ -105,7 +105,8 @@ test('one public round assessment reaches both seats and refreshes only on a new
       return new DecisionRouter(config, l1, l2, store, new DecisionLogger(path.join(dir, seat)), shared);
     };
     const [first, second] = [router('first'), router('second')];
-    const board = (key = 'r1', boardKey = 'Act 1', investigation = true) => mockState({
+    const board = (key = 'r1', boardKey = 'Act 1', investigation = true, roundHint = 1) => mockState({
+      roundHint,
       assessment: { key, boardKey, facts: 'Live Enemies in Play: NONE', investigation },
     });
     const q = makeChoiceQuestion();
@@ -113,19 +114,47 @@ test('one public round assessment reaches both seats and refreshes only on a new
     assert.equal(assessments, 0);
     assert.equal((await first.decide('g1', 2, board(), { ...q, options: [q.options[0]] }, true)).tier, 'L0');
     assert.equal(assessments, 0, 'a one-option confirmation must not wait for a round assessment');
-    assert.equal((await first.decide('g1', 2, board(), q, true)).tier, 'L1');
+    const action = { ...q, category: 'action_turn' as const };
+    assert.equal((await first.decide('g1', 2, board(), action, true)).escalationReason, 'shared_round_plan');
+    assert.match(l2Prompt, /Observed|Shared observed facts/);
+    assert.match(l2Prompt, /Legal Options/);
     assert.equal((await second.decide('g1', 3, board(), q, true)).tier, 'L1');
     assert.equal(assessments, 1);
     assert.match(l1Notes, /Public board 1[\s\S]*P1: Search/);
     await second.decide('g1', 4, board('r2', 'Act 1', false), q, true);
     assert.equal(assessments, 1);
-    const critical = makeChoiceQuestion({ options: q.options.map((o) => ({ ...o, earlyResign: true })) });
-    assert.equal((await second.decide('g1', 5, board('r2-advanced', 'Act 2', false), critical, true)).tier, 'L2');
+    assert.doesNotMatch(l1Notes, /Public board 1/);
+    assert.equal((await second.decide('g1', 5, board('r2', 'Act 1', true, 2), action, true)).tier, 'L2');
     assert.equal(assessments, 2);
-    assert.match(l2Prompt, /Public board 2[\s\S]*DO_NOT_RESIGN/);
+    assert.equal((await second.decide('g1', 6, board('r2-advanced', 'Act 2', true, 2), action, true)).tier, 'L2');
+    assert.equal(assessments, 3, 'a real act/agenda change invalidates the plan');
+    await second.decide('g1', 7, board('r2', 'Act 1', true, 2), action, true);
+    assert.equal(assessments, 3, 'revisiting a board in the same round does not call twice');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an L2 response cannot publish stale shared claims after a newer decision is observed', async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const memory = new TacticalMemoryStore(dir);
+  const { promise, resolve } = Promise.withResolvers<System2Response>();
+  const router = new DecisionRouter(loadConfig(), { isEnabled: false, deploymentName: '' }, {
+    provider: 'azure-foundry', modelName: 'terra', isConfigured: true, complete: () => promise,
+  }, memory, new DecisionLogger(dir));
+  const state = mockState({ assessment: { key: 'one', boardKey: 'board', facts: 'observed', investigation: true } });
+  const question = makeChoiceQuestion({ category: 'action_turn' });
+  const pending = router.decide('g1', 1, state, question, true);
+  await router.decide('g1', 2, state, { ...question, options: [question.options[0]] }, true);
+  resolve({ model: 'terra', provider: 'azure-foundry', latencyMs: 0, usage: null, text: JSON.stringify({
+    choice_index: 0, turn_plan_zh: 'stale turn', round_claims: {
+      situationBrief: 'stale board', priorities: ['Search', 'Guard', 'Prepare'], resignPolicy: 'DO_NOT_RESIGN',
+    },
+  }) });
+  await pending;
+  assert.equal(memory.formatRoundPriority('g1', 'one'), '');
+  assert.equal(memory.getOrCreate('g1').activeTurnPlan, '');
 });
 
 test('empty or invalid L2 replies avoid the first hazardous action and follow a safe L1 ranking', async () => {
@@ -404,7 +433,10 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
     const crisis = { ...state, isCrisis: true, crisisReasons: ['Roland Banks low vitals'] };
     const routine = await router.decide('g1', 14, crisis, makeChoiceQuestion(), true);
     assert.equal(routine.tier, 'L1', 'low vitals do not bypass L1 for all routine prompts');
-    const highStakes = await router.decide('g1', 15, crisis, q, true);
+    assert.equal((await router.decide('g1', 15, crisis, q, true)).tier, 'L1', 'low vitals alone allow a routine action');
+    const highStakes = await router.decide('g1', 15, {
+      ...crisis, crisisReasons: ['Lethal enemy-phase pressure if unchanged'],
+    }, q, true);
     assert.match(highStakes.escalationReason ?? '', /^crisis_state/);
 
     nextS1 = { ...nextS1, confidence: 0.65 };
@@ -414,7 +446,7 @@ test('DecisionRouter accepts high-confidence L1 and escalates low-confidence L1 
       })),
     });
     assert.equal((await router.decide('g1', 16, state, manyOptions, true)).tier, 'L1');
-    assert.match((await router.decide('g1', 17, state, q, true)).escalationReason ?? '', /<0\.72/);
+    assert.match((await router.decide('g1', 17, state, q, true)).escalationReason ?? '', /<0\.67/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

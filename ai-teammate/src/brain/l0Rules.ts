@@ -20,16 +20,20 @@ export function evaluateL0Rule(question: FormattedQuestion): L0Decision | null {
     return null;
   }
 
-  // Fixed-bound amounts (only 1 mathematically possible allocation)
+  // Resolve only when the bounds and the engine target prove a unique allocation.
   if (question.kind !== 'choice') {
-    const allFixed = question.slots.length > 0 && question.slots.every((s) => s.minBound === s.maxBound);
-    if (allFixed) {
+    const min = question.slots.reduce((sum, s) => sum + s.minBound, 0);
+    const max = question.slots.reduce((sum, s) => sum + s.maxBound, 0);
+    const target = question.target;
+    const unique = min === max || target?.tag === 'TotalAmountTarget' && (target.contents === min || target.contents === max) ||
+      target?.tag === 'MaxAmountTarget' && target.contents === min || target?.tag === 'MinAmountTarget' && target.contents === max;
+    if (unique && question.slots.length > 0) {
       const amounts = computeValidAmountsFallback(question.slots, question.target);
       if (amounts) {
         return {
           answerPayload: question.buildAnswer(amounts),
           selectedLabelZh: '按唯一合法数量自动确认',
-          reasoningZh: 'L0 规则直通：所有数量选项上下限固定，唯一合法方案已自动提交。',
+          reasoningZh: 'L0 规则直通：数量上下限和目标合计只允许一个合法分配。',
         };
       }
     }

@@ -106,12 +106,23 @@ test('a crashed reservation still counts against later campaigns and its own res
   first.reserve(5000);
   const resumed = openCampaignBudget(file, 0.01);
   resumed.startRun('one', 5, 0);
-  assert.deepEqual(resumed.totals, { authorizedUsd: 0.002, uncertainUsd: 0.005, capUsd: 0.01, runs: 1 });
+  assert.deepEqual(resumed.totals, { authorizedUsd: 0.002, uncertainUsd: 0.005, capUsd: 0.01, runs: 1, retiredRuns: 0 });
   assert.throws(() => resumed.startRun('two', 5, 0.003001), /budget cap/i);
   assert.throws(() => resumed.reserve(3001), /budget cap/i);
   for (const id of ['two', 'three', 'four', 'five']) resumed.startRun(id, 5, 0);
   assert.throws(() => resumed.startRun('six', 5, 0), /start cap/);
   assert.throws(() => openCampaignBudget(file, 10), /Invalid budget/);
+  assert.throws(() => resumed.retireRun('absent', 'game-absent'), /already belong/);
+  resumed.retireRun('one', 'game-one');
+  resumed.retireRun('two', 'game-two');
+  assert.throws(() => resumed.retireRun('three', 'game-three'), /allowance exhausted/);
+  const withReplacements = openCampaignBudget(file, 0.01);
+  assert.throws(() => withReplacements.startRun('one', 5, 0), /cannot resume/);
+  assert.throws(() => withReplacements.startRun('six', 5, 0.004), /budget cap/i);
+  withReplacements.startRun('six', 5, 0.003);
+  withReplacements.startRun('seven', 5, 0);
+  assert.throws(() => withReplacements.startRun('eight', 5, 0), /start cap/);
+  assert.deepEqual(withReplacements.totals, { authorizedUsd: 0.002, uncertainUsd: 0.005, capUsd: 0.01, runs: 7, retiredRuns: 2 });
 });
 
 test('a run refuses a second owner and restores only complete event records', (t) => {

@@ -93,7 +93,7 @@ export class DecisionRouter {
             content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist and applicable preset guidance to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Verify against available cards and legal options; do not infer draw order or your partner's deck.\n\n${mem.pilotingGuideEn ?? ''}\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
           },
         ],
-        { jsonMode: true, maxTokens: 500, quick: true },
+        { jsonMode: true, maxTokens: 500, quick: true, purpose: 'opening' },
       );
 
       const parsed = extractJsonObject<{
@@ -108,41 +108,23 @@ export class DecisionRouter {
     }
   }
 
-  private async ensureRoundPriority(gameId: string, state: SerializedGameState) {
+  private beginRoundPlan(gameId: string, state: SerializedGameState, question: FormattedChoiceQuestion) {
     const board = state.assessment;
-    if (!board || !this.system2.isConfigured) return;
+    if (!board?.investigation || !['action_turn', 'turn_order'].includes(question.category) || !this.system2.isConfigured) return;
     const previous = this.roundMemory.getOrCreate(gameId).roundAssessment;
-    if (previous?.key === board.key || !board.investigation && (!previous || previous.boardKey === board.boardKey)) return;
-    const attempt = { key: board.key, boardKey: board.boardKey };
-    this.roundMemory.setRoundAssessment(gameId, attempt);
-    try {
-      const response = await this.system2.complete([
-        { role: 'system', content: `${PERMANENT_TACTICAL_GUIDE_EN}
-
-Give one shared assessment from visible facts. P1: the next objective or survival result this round, with the missing cost, contributor or timing window. P2: who unlocks whom and acts first, then the partner's follow-up and the actions or payment it needs. P3: the feasible fallback if the critical test fails or the window is not offered. An individual turn ending is not round end. Never count future enemies, payments or damage as facts. Use DO_NOT_RESIGN by default; a normal or unknown Agenda flip is not a reason to resign. Consider resignation only for unavoidable defeat before any rescue or a confirmed terminal deadline with no better feasible result. Output JSON only:
-{"situationBrief":"one short factual sentence","priorities":["P1 concrete goal","P2 concrete goal","P3 concrete goal"],"resignPolicy":"DO_NOT_RESIGN or RESIGN_IF_LETHAL or SAFE_RESIGN_OK"}` },
-        { role: 'user', content: board.facts },
-      ], { jsonMode: true, maxTokens: 700, quick: true });
-      const parsed = extractJsonObject<Partial<RoundPriorityStack>>(response.text);
-      if (typeof parsed.situationBrief !== 'string' || !parsed.situationBrief.trim() ||
-          !Array.isArray(parsed.priorities) || parsed.priorities.length !== 3 ||
-          !parsed.priorities.every((goal) => typeof goal === 'string' && goal.trim()) ||
-          !parsed.resignPolicy || !['DO_NOT_RESIGN', 'RESIGN_IF_LETHAL', 'SAFE_RESIGN_OK'].includes(parsed.resignPolicy)) {
-        throw new Error('Invalid round priority schema');
-      }
-      const [p1, p2, p3] = parsed.priorities;
-      this.roundMemory.setRoundAssessment(gameId, { ...attempt, priority: {
-        situationBrief: parsed.situationBrief.trim().slice(0, 200),
-        priorities: [p1.trim().slice(0, 140), p2.trim().slice(0, 140), p3.trim().slice(0, 140)],
-        resignPolicy: parsed.resignPolicy,
-      } });
-    } catch (error) {
-      console.warn('[DecisionRouter] Round assessment unavailable:', error instanceof Error ? error.message : String(error));
-    }
+    const tried = previous?.round === state.roundHint ? previous?.tried ?? [previous.key] : [];
+    if (previous?.key === board.key || tried.includes(board.key) || !this.roundMemory.startRoundFlight(gameId)) return;
+    const attempt = { key: board.key, boardKey: board.boardKey, round: state.roundHint, tried: [...tried, board.key] };
+    this.roundMemory.setRoundAssessment(gameId, attempt); // Claim before awaiting; neither seat issues a duplicate.
+    return attempt;
   }
 
   private roundPriority(gameId: string, state: SerializedGameState) {
-    return this.roundMemory.formatRoundPriority(gameId, state.assessment?.boardKey);
+    return this.roundMemory.formatRoundPriority(gameId, state.assessment?.key);
+  }
+
+  private promptMemory(gameId: string, state: SerializedGameState, compact: boolean) {
+    return this.memoryStore.formatForPrompt(gameId, compact, state.roundHint, state.partnerCanAct !== false, state.assessment?.boardKey);
   }
 
   /**
@@ -159,6 +141,8 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
     if (question.kind === 'unsupported' || question.kind === 'deck') {
       throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
     }
+    const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
+    this.roundMemory.observeBoard(gameId, version);
     if (question.kind === 'choice' && question.category === 'skill_commit') {
       const canStart = question.options.some((option) => option.kind === 'start_test');
       const forward = question.options.filter((option) =>
@@ -185,10 +169,8 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       return outcome;
     }
 
-    if (question.kind === 'choice') {
-      if (['mulligan', 'action_turn'].includes(question.category)) await this.ensureOpeningPlaybook(gameId, state);
-      await this.ensureRoundPriority(gameId, state);
-    }
+    if (question.kind === 'choice' && question.category === 'mulligan') await this.ensureOpeningPlaybook(gameId, state);
+    else if (state.pilotingGuideEn !== undefined) this.memoryStore.setPilotingGuide(gameId, state.pilotingGuideEn);
 
     // Numeric amount questions go straight to L2 (with strict validation + safe fallback)
     if (question.kind !== 'choice') {
@@ -199,19 +181,24 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
     }
 
     // Choice questions: determine whether to attempt L1 or go directly to L2
-    const directL2Reason = this.checkDirectL2Escalation(gameId, state, question);
+    const roundPlan = this.beginRoundPlan(gameId, state, question);
+    const directL2Reason = roundPlan ? 'shared_round_plan' : this.checkDirectL2Escalation(state, question);
     if (directL2Reason) {
-      hooks?.onActivityChange?.('planning_l2');
-      const outcome = await this.decideChoiceWithL2(gameId, state, question, directL2Reason);
-      this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
-      return outcome;
+      try {
+        hooks?.onActivityChange?.('planning_l2');
+        const outcome = await this.decideChoiceWithL2(gameId, state, question, directL2Reason, undefined, version);
+        this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
+        return outcome;
+      } finally {
+        if (roundPlan) this.roundMemory.finishRoundFlight(gameId);
+      }
     }
 
     // Tier 1: System 1 (Microsoft-Decision-1.1) with calibrated confidence + noul + risk gate
     if (this.system1.isEnabled) {
       hooks?.onActivityChange?.('thinking_l1');
       let s1: SystemOneResult;
-      const memCompact = [this.roundPriority(gameId, state), this.memoryStore.formatForPrompt(gameId, true)].filter(Boolean).join('\n');
+      const memCompact = [this.roundPriority(gameId, state), this.promptMemory(gameId, state, true)].filter(Boolean).join('\n');
       try {
         s1 = await this.system1.evaluateChoice({
           compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
@@ -222,7 +209,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       } catch (err) {
         const reason = `L1_error_fallback: ${err instanceof Error ? err.message.slice(0, 100) : String(err)}`;
         hooks?.onActivityChange?.('planning_l2');
-        const outcome = await this.decideChoiceWithL2(gameId, state, question, reason);
+        const outcome = await this.decideChoiceWithL2(gameId, state, question, reason, undefined, version);
         this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
         return outcome;
       }
@@ -230,7 +217,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       const chosen = question.options.find((o) => o.answerIndex === s1.chosenAnswerIndex);
       const routineThreshold = this.routineConfidenceThreshold(state, question);
       const escalationReason = !chosen ? 'l1_invalid_choice'
-        : chosen.earlyResign || chosen.lethalOpportunityAttack ? 'l1_high_consequence_choice'
+        : chosen.earlyResign || chosen.lethalOpportunityAttack || chosen.highConsequence ? 'l1_high_consequence_choice'
           : this.checkSystem1Escalation(s1, routineThreshold);
       if (chosen && !escalationReason) {
         const outcome: BrainDecisionOutcome = {
@@ -249,14 +236,14 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       }
 
       hooks?.onActivityChange?.('planning_l2');
-      const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason ?? 'l1_invalid_choice', s1);
+      const outcome = await this.decideChoiceWithL2(gameId, state, question, escalationReason ?? 'l1_invalid_choice', s1, version);
       this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
       return outcome;
     }
 
     // System 1 disabled -> direct L2
     hooks?.onActivityChange?.('planning_l2');
-    const outcome = await this.decideChoiceWithL2(gameId, state, question, 'system1_disabled');
+    const outcome = await this.decideChoiceWithL2(gameId, state, question, 'system1_disabled', undefined, version);
     this.recordOutcome(gameId, scenarioSteps, state, question, outcome, autoSubmitted);
     return outcome;
   }
@@ -266,7 +253,6 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
   }
 
   private checkDirectL2Escalation(
-    gameId: string,
     state: SerializedGameState,
     question: FormattedChoiceQuestion,
   ): string | null {
@@ -275,18 +261,8 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
     if (question.category === 'story_read' && question.options.length > 1) return 'scenario_branch_decision';
     if (question.category === 'encounter_choice') return 'encounter_treachery_choice';
 
-    // Start-of-turn 3-action planning via L2 once per turn!
-    const mem = this.memoryStore.getOrCreate(gameId);
-    if (
-      state.isStartOfAiTurn &&
-      question.category === 'action_turn' &&
-      !this.roundPriority(gameId, state) &&
-      mem.activeTurnPlanRound !== state.roundHint
-    ) {
-      return 'start_of_turn_3_action_planning';
-    }
-
-    if (state.isCrisis && (question.category === 'action_turn' || question.category === 'damage_horror')) {
+    if (state.isCrisis && (question.category === 'damage_horror' ||
+        question.category === 'action_turn' && state.crisisReasons.some((reason) => reason.startsWith('Lethal enemy-phase')))) {
       return `crisis_state(${state.crisisReasons.slice(0, 2).join('; ')})`;
     }
 
@@ -296,7 +272,8 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
   }
 
   private routineConfidenceThreshold(state: SerializedGameState, question: FormattedChoiceQuestion): number | undefined {
-    if (state.isCrisis || question.options.some((o) => o.lethalOpportunityAttack || o.earlyResign)) return;
+    if (state.isCrisis) return;
+    if (question.category === 'action_turn' && !state.isStartOfAiTurn) return 0.67;
     if (question.category === 'fast_window' || question.category === 'reaction_window') return 0.62;
     if (question.category === 'general' && question.options.every((o) => o.labelEn.startsWith('Discard / Mulligan '))) return 0.62;
     if (question.category === 'skill_commit' && (state.skillTestWinRate ?? 0) >= 0.75 &&
@@ -321,7 +298,8 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
   private safestFallback(question: FormattedChoiceQuestion, hint?: SystemOneResult) {
     const candidates = question.options.map((option, i) => ({
       option,
-      risk: (option.lethalOpportunityAttack ? 8 : option.opportunityAttack ? 2 : 0) + (option.earlyResign ? 4 : 0),
+      risk: (option.lethalOpportunityAttack ? 8 : option.opportunityAttack ? 2 : 0) +
+        (option.earlyResign ? 4 : 0) + (option.highConsequence ? 6 : 0),
       probability: hint?.probabilities[`opt_${i}`] ?? (hint?.chosenAnswerIndex === option.answerIndex ? hint.topProbability : 0),
       confirmation: ['pass', 'apply_results', 'start_test'].includes(option.kind) ? 1 : 0,
     })).sort((a, b) => a.risk - b.risk || b.probability - a.probability || b.confirmation - a.confirmation);
@@ -335,6 +313,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
     question: FormattedChoiceQuestion,
     escalationReason: string,
     s1Hint?: SystemOneResult,
+    version?: string,
   ): Promise<BrainDecisionOutcome> {
     if (!this.system2.isConfigured) {
       const fallbackOpt = this.safestFallback(question, s1Hint);
@@ -352,8 +331,10 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
     }
 
     const keywordSection = formatKeywordGlossaryEn(state.detectedKeywords);
-    const memorySection = this.memoryStore.formatForPrompt(gameId, false);
-    const optionLines = question.options
+    const memorySection = this.promptMemory(gameId, state, false);
+    const macro = escalationReason === 'shared_round_plan' ? state.assessment : undefined;
+    const optionLines = [...question.options]
+      .sort((a, b) => Number(Boolean(a.highConsequence || a.lethalOpportunityAttack)) - Number(Boolean(b.highConsequence || b.lethalOpportunityAttack)))
       .map(
         (o) =>
           `[${o.answerIndex}] ${o.labelEn}${o.detailEn ? ` | Rules: ${o.detailEn}` : ''}`,
@@ -368,9 +349,10 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
 {
   "choice_index": <exact integer index in brackets from Legal Options>,
   "reasoning_zh": "<1-2 concise, natural Chinese sentences explaining WHY to your human teammate, using the Chinese UI card/location names from the glossary>",
-  "turn_plan_zh": "<if this is the start of your Investigation turn or the plan changed, a brief 3-action Chinese plan; otherwise empty string>",
+  "turn_plan_zh": "<if this is the start of your Investigation turn or the plan changed, a brief Chinese plan within remaining actions; otherwise empty string>",
   "chat_callout_zh": "<optional <=45 char natural Chinese table-talk callout ONLY for notable plays like killing a monster, warning about doom, or acknowledging a directive; otherwise empty string>"
 }`,
+      macro ? `Include a "round_claims" JSON object with "situationBrief" (one sentence), "priorities" (3 short strings: P1 the result and cost, P2 who acts and how the other can actually help, P3 failure contingency), and "resignPolicy" ("DO_NOT_RESIGN" by default, "RESIGN_IF_LETHAL" for unavoidable defeat, "SAFE_RESIGN_OK" only for a verified terminal deadline and no better result). These are proposed plans, not changes to the board. Choose the current legal answer (turn order or a first action) in the SAME reply. Never include private hand/deck information in the shared claims.` : '',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -380,6 +362,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       question.category === 'mulligan' ? state.ownDeckForOpening : '',
       keywordSection,
       this.choiceCoachAdvice(state, question),
+      macro ? `## Shared observed facts (current public board)\n${macro.facts}` : '',
       this.roundPriority(gameId, state),
       memorySection ? `## Tactical Memory\n${memorySection}` : '',
       question.sourceCardEn ? `## Question Source Card\n${question.sourceCardEn}` : '',
@@ -397,7 +380,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      { jsonMode: true },
+      { jsonMode: true, purpose: macro ? 'macro' : 'tactical' },
     );
 
     let chosenOpt = this.safestFallback(question, s1Hint);
@@ -411,6 +394,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
         reasoning_zh?: string;
         turn_plan_zh?: string;
         chat_callout_zh?: string;
+        round_claims?: Partial<RoundPriorityStack>;
       }>(res.text);
 
       const choice = question.options.find((o) => o.answerIndex === parsed.choice_index);
@@ -425,12 +409,29 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
       if (typeof parsed.chat_callout_zh === 'string' && parsed.chat_callout_zh.trim()) {
         chatCalloutZh = parsed.chat_callout_zh.trim();
       }
+      if (macro && version && this.roundMemory.isCurrentBoard(gameId, version)) {
+        const claims = parsed.round_claims;
+        const attempt = this.roundMemory.getOrCreate(gameId).roundAssessment;
+        if (attempt?.key === macro.key && typeof claims?.situationBrief === 'string' &&
+            Array.isArray(claims.priorities) && claims.priorities.length === 3 &&
+            claims.priorities.every((goal) => typeof goal === 'string' && goal.trim()) &&
+            (claims.resignPolicy === 'DO_NOT_RESIGN' || claims.resignPolicy === 'RESIGN_IF_LETHAL' || claims.resignPolicy === 'SAFE_RESIGN_OK')) {
+          const [p1, p2, p3] = claims.priorities;
+          this.roundMemory.setRoundAssessment(gameId, { ...attempt, priority: {
+            situationBrief: claims.situationBrief.trim().slice(0, 200),
+            priorities: [p1.trim().slice(0, 140), p2.trim().slice(0, 140), p3.trim().slice(0, 140)],
+            resignPolicy: claims.resignPolicy,
+          } });
+        } else {
+          console.warn('[DecisionRouter] Missing or invalid shared round claims; action still usable');
+        }
+      }
     } catch (err) {
       reasoningZh = `L2 响应解析回退，采用风险较低的合法选项（${err instanceof Error ? err.message.slice(0, 60) : 'parse error'}）。`;
     }
 
-    if (turnPlanZh) {
-      this.memoryStore.setActiveTurnPlan(gameId, turnPlanZh, state.roundHint);
+    if (turnPlanZh && (!version || this.roundMemory.isCurrentBoard(gameId, version))) {
+      this.memoryStore.setActiveTurnPlan(gameId, turnPlanZh, state.roundHint, state.assessment?.boardKey);
     }
 
     return {
@@ -489,7 +490,7 @@ Give one shared assessment from visible facts. P1: the next objective or surviva
           content: `${state.summaryEn}\n${this.roundPriority(gameId, state)}\n\n## Amount Allocation Prompt\n${question.promptEn}\nConstraint: ${question.targetDescEn}\nSlots:\n${slotLines}`,
         },
       ],
-      { jsonMode: true, maxTokens: 600 },
+      { jsonMode: true, maxTokens: 600, purpose: 'tactical' },
     );
 
     let chosenAmounts = fallback;

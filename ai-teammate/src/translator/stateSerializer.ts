@@ -38,6 +38,7 @@ export interface SerializedGameState {
   partnerInvestigatorCode: string | null;
   partnerInvestigatorNameEn: string;
   partnerInvestigatorNameZh: string;
+  partnerCanAct?: boolean;
   phaseEn: string;
   phaseZh: string;
   isSkillTestActive: boolean;
@@ -228,6 +229,7 @@ export function serializeGameState(
   aiPlayerId: string,
   db: CardDb,
   selectedDeck?: ArkhamDBDecklist,
+  observedRound?: number,
 ): SerializedGameState {
   const investigators = Object.values(game.investigators ?? {});
   const aiInv = investigators.find((i) => i.playerId === aiPlayerId) ?? null;
@@ -276,6 +278,8 @@ export function serializeGameState(
   );
 
   const roster = Object.values(game.investigators);
+  const partnerCanAct = Boolean(partnerInv && isInPlay(partnerInv) && !partnerInv.endedTurn &&
+    (partnerInv.remainingActions ?? 0) > 0);
   const playerCount = game.playerCount ?? (game.playerOrder?.length || roster.length);
   const doom = totalBoardDoom(game);
   const agendaClock: string[] = [];
@@ -290,12 +294,20 @@ export function serializeGameState(
     const side = ag.sequence?.agendaSequenceSide ?? ag.sequence?.side ?? 'A';
     const agText = db.getCardTextEn(ag.id, ag.flipped || side === 'B');
     corpusParts.push(agText);
-    const clock = `Agenda ${step}${side}: ${agName} (card doom ${agDoom}, total doom ${doom} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - doom)} Mythos check(s) until threshold at +1 doom/round, absent other changes`}). This clock is for the current card; reaching its threshold is not proof of scenario defeat.`;
+    const stack = ag.deckId == null ? undefined : Array.isArray(scenario?.agendaStack)
+      ? scenario.agendaStack.find(([deck]) => deck === ag.deckId)?.[1]
+      : scenario?.agendaStack?.[ag.deckId];
+    const currentKnown = stack?.length && unwrapCardContents(stack[0]).cardCode === ag.id;
+    const isFinal = currentKnown && stack.length === 1 && Object.keys(game.agendas).length === 1;
+    const clock = `Agenda ${step}${side}: ${agName} (card doom ${agDoom}, total doom ${doom} / threshold ${thresh ?? '?'}${thresh == null ? '' : `; ${Math.max(1, thresh - doom)} Mythos check(s) until threshold at +1 doom/round, absent other changes`}). ${isFinal
+      ? 'Final Agenda card; check its actual resolution conditions, do not assume defeat.'
+      : currentKnown && stack.length > 1 ? 'A regular Agenda transition, not a terminal deadline.'
+        : 'Future clock/terminal status unknown; a flip is not proof of defeat.'}`;
     agendaClock.push(clock);
     lines.push(clock);
     if (agText) lines.push(`Agenda card text (rules/conditions, not a record of what has happened): ${agText}`);
-    if (thresh !== null && doom >= thresh - 1) {
-      crisisReasons.push(`Agenda about to advance (Doom ${doom}/${thresh})`);
+    if (isFinal && side === 'A' && thresh !== null && thresh > 0 && doom >= thresh - 1) {
+      crisisReasons.push(`Final Agenda near threshold (Doom ${doom}/${thresh})`);
     }
   }
 
@@ -428,7 +440,7 @@ export function serializeGameState(
     const locName = locObj ? formatLocationNameEn(locObj, db) : invLocId || 'None';
     const deckCount = inv.deckSize ?? (Array.isArray(inv.deck) ? inv.deck.length : '?');
 
-    if (isSelf && (remHealth <= 2 || remSanity <= 2)) {
+    if (isSelf && isInPlay(inv) && (remHealth > 0 && remHealth <= 2 || remSanity > 0 && remSanity <= 2)) {
       crisisReasons.push(`${nameEn} low vitals (HP ${remHealth}/${inv.health}, Sanity ${remSanity}/${inv.sanity})`);
     }
 
@@ -514,11 +526,9 @@ export function serializeGameState(
         return formatEnemyBriefEn(e, db, corpusParts);
       });
       invLines.push(`Engaged Enemies: ${eStrs.join('; ')}`);
-      if (isSelf && engaged.some((e) => !e.exhausted)) {
-        crisisReasons.push(
-          `Engaged with ready enemy (${engaged.map((e) => db.getCardNameEn(e.cardCode)).join(', ')})`,
-        );
-      }
+    }
+    if (isSelf && isInPlay(inv) && attackRisk(game, inv, db, false)?.lethal) {
+      crisisReasons.push(`Lethal enemy-phase pressure if the board does not change`);
     }
 
     // STRICT FAIRNESS: Only include hand cards for AI itself, never partner's hand!
@@ -557,7 +567,14 @@ export function serializeGameState(
   };
 
   if (aiInv) lines.push(...formatInvestigator(aiInv, true));
-  if (partnerInv) lines.push(...formatInvestigator(partnerInv, false));
+  if (partnerInv) {
+    if (isInPlay(partnerInv)) {
+      lines.push(...formatInvestigator(partnerInv, false));
+      if (!partnerCanAct) lines.push('Partner has no proactive actions now; only still-legal passive/reaction support remains.');
+    } else {
+      lines.push(`## Partner — ${partnerNameEn}: out of play; no rescue, actions, payments or support.`);
+    }
+  }
 
   // Map / Locations (STRICT FAIRNESS: unrevealed locations NEVER expose front text!)
   const locations = Object.values(game.locations ?? {});
@@ -674,7 +691,9 @@ export function serializeGameState(
       ? `AI (${aiNameEn}): Loc=${aiLocObj ? formatLocationNameEn(aiLocObj, db) : '?'}(Shroud=${aiLocObj?.modifiedShroud ?? '?'},Clues=${tokenCount(aiLocObj?.tokens, 'Clue')}) Actions=${aiInv.remainingActions ?? 0} HP=${aiInv.health - tokenCount(aiInv.tokens, 'Damage')}/${aiInv.health} Sanity=${aiInv.sanity - tokenCount(aiInv.tokens, 'Horror')}/${aiInv.sanity} Res=${tokenCount(aiInv.tokens, 'Resource')} Clues=${tokenCount(aiInv.tokens, 'Clue')} Skills(W/I/C/A)=${aiInv.modifiedWillpower ?? aiInv.willpower}/${aiInv.modifiedIntellect ?? aiInv.intellect}/${aiInv.modifiedCombat ?? aiInv.combat}/${aiInv.modifiedAgility ?? aiInv.agility} Engaged=${(aiInv.engagedEnemies ?? []).map((id) => (game.enemies[id] ? db.getCardNameEn(game.enemies[id].cardCode) : id)).join(',') || 'None'}`
       : 'AI: Choosing deck',
     partnerInv
-      ? `Partner (${partnerNameEn}): Loc=${partnerLocId && game.locations[partnerLocId] ? formatLocationNameEn(game.locations[partnerLocId], db) : '?'} HP=${partnerInv.health - tokenCount(partnerInv.tokens, 'Damage')}/${partnerInv.health} Sanity=${partnerInv.sanity - tokenCount(partnerInv.tokens, 'Horror')}/${partnerInv.sanity} Engaged=${(partnerInv.engagedEnemies ?? []).length}`
+      ? isInPlay(partnerInv)
+        ? `Partner (${partnerNameEn}): Loc=${partnerLocId && game.locations[partnerLocId] ? formatLocationNameEn(game.locations[partnerLocId], db) : '?'} HP=${partnerInv.health - tokenCount(partnerInv.tokens, 'Damage')}/${partnerInv.health} Sanity=${partnerInv.sanity - tokenCount(partnerInv.tokens, 'Horror')}/${partnerInv.sanity} Engaged=${(partnerInv.engagedEnemies ?? []).length} proactive actions=${partnerCanAct ? partnerInv.remainingActions : 0}`
+        : `Partner (${partnerNameEn}): out of play; no actions or support.`
       : '',
     game.skillTest && game.skillTest.valueBreakdown
       ? computeSkillTestWinRate(game.skillTest)?.summaryEn
@@ -692,7 +711,7 @@ export function serializeGameState(
     !game.inAction &&
     !game.skillTest;
 
-  const round = game.roundCount ?? game.undoRoundStep;
+  const round = game.roundCount ?? observedRound ?? game.undoRoundStep;
   const table = roster.filter(isInPlay).sort((a, b) => a.id.localeCompare(b.id));
   const critical = table.filter((i) =>
     i.health - tokenCount(i.tokens, 'Damage') <= 2 || i.sanity - tokenCount(i.tokens, 'Horror') <= 2 ||
@@ -709,15 +728,16 @@ export function serializeGameState(
     investigation: game.phase === 'InvestigationPhase',
     facts: [
       ...agendaClock, ...actObjectives, ...enemyAnchors,
-      ...compactParts.filter((line) => line && /^(?:AI \(|Partner \(|Enemies:)/.test(line)),
       ...table.map((inv) => {
         const assets = Object.values(game.assets).filter((a) => !a.flipped && (a.controller === inv.id || a.controller == null && inv.assets?.includes(a.id)));
         const risk = attackRisk(game, inv, db, false);
-        return `${db.getCardNameEn(inv.cardCode)}: ${inv.remainingActions ?? 0} actions, ` +
+        const loc = game.locations[investigatorLocationId(inv) ?? ''];
+        return `${db.getCardNameEn(inv.cardCode)} @ ${loc ? formatLocationNameEn(loc, db) : 'unknown location'}: ${inv.endedTurn ? 0 : inv.remainingActions ?? 0} actions, ` +
           `${tokenCount(inv.tokens, 'Clue')} clues, ${tokenCount(inv.tokens, 'Resource')} resources, ` +
           `public ready assets ${assets.filter((a) => !a.exhausted).map((a) => db.getCardNameEn(a.cardCode)).join(', ') || 'none'}` +
           (risk ? `; incoming enemy phase pressure ${risk.damage} damage / ${risk.horror} horror${risk.lethal ? ' (lethal if unchanged)' : ''}` : '');
       }),
+      ...(partnerInv && !isInPlay(partnerInv) ? [`${partnerNameEn}: out of play; no support.`] : []),
       ...highlights.filter((line) => line.startsWith('Map distances')),
     ].join('\n'),
   } : undefined;
@@ -740,6 +760,7 @@ export function serializeGameState(
     partnerInvestigatorCode: partnerInv ? normalizeCardCode(partnerInv.cardCode) : null,
     partnerInvestigatorNameEn: partnerNameEn,
     partnerInvestigatorNameZh: partnerNameZh,
+    partnerCanAct,
     phaseEn,
     phaseZh,
     isSkillTestActive: Boolean(game.skillTest),
@@ -747,7 +768,7 @@ export function serializeGameState(
     isCrisis: crisisReasons.length > 0,
     crisisReasons,
     isStartOfAiTurn,
-    roundHint: game.roundCount ?? Math.max(1, Math.floor(totalBoardDoom(game) + 1)),
+    roundHint: round ?? 0,
     assessment,
   };
 }

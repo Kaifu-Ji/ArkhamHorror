@@ -276,6 +276,69 @@ test('board facts separate printed spawns from live elite enemies and expose act
   assert.notEqual(after.assessment?.boardKey, before.assessment?.boardKey);
 });
 
+test('ordinary or unknown Agenda pressure is not a crisis; only the public last card or real danger is', () => {
+  const game = buildSampleGame();
+  game.acts = { objective: { id: 'objective', sequence: [1, 'A'] } };
+  game.agendas = { clock: { id: 'clock', deckId: 1, doom: 2, modifiedDoomThreshold: 3 } };
+  game.scenario!.agendaStack = [[1, [{ id: 'card', cardCode: 'clock' }, { id: 'hidden', cardCode: 'secretNextAgendaCode' }]]];
+  const inspect = (player = 'ai-player') => serializeGameState(game, player, testDb, undefined, 7);
+  const first = inspect();
+  assert.equal(first.isCrisis, false, 'one nonlethal engaged enemy and an ordinary flip');
+  assert.equal(first.roundHint, 7);
+  assert.ok(first.assessment);
+  assert.equal(first.assessment.key, inspect('human-player').assessment?.key);
+  assert.doesNotMatch(first.summaryEn, /secretNextAgendaCode/);
+  game.scenario!.agendaStack = undefined;
+  assert.equal(inspect().isCrisis, false);
+  game.scenario!.agendaStack = [[1, [{ id: 'card', cardCode: 'clock' }]]];
+  assert.match(inspect().crisisReasons.join(), /Final Agenda/);
+  game.totalDoom = 0;
+  game.investigators['01001'].tokens = { Damage: 8 };
+  assert.match(inspect().crisisReasons.join(), /low vitals|lethal/i);
+});
+
+test('preflight exposes a threatened exit, counts each enemy once, and preserves legal help or escape', () => {
+  const game = buildSampleGame();
+  game.skillTest = undefined;
+  const ai = game.investigators['01001'];
+  const ally = game.investigators['01002'];
+  ally.remainingActions = 3;
+  ally.resigned = true;
+  ai.tokens = { Damage: 8 };
+  ai.remainingActions = 1;
+  const exit = game.locations['loc-hall'];
+  exit.revealed = true;
+  game.enemies.another = { ...game.enemies['enemy-1'], id: 'another', engagedInvestigators: [], placement: { tag: 'AtLocation', contents: exit.id } };
+  game.enemies.hidden = { ...game.enemies.another, id: 'hidden', placement: { tag: 'OutOfPlay' }, healthDamage: 9 };
+  const db = CardDb.fromInMemory([
+    { code: exit.cardCode, name: 'Exit', text: '[action] Resign. Leave.' },
+    { code: '01159', name: 'Threat', text: 'Hunter.' },
+    { code: ally.cardCode, name: 'Partner' },
+  ]);
+  const ask = () => formatQuestion({ tag: 'PlayerWindowChooseOne', choices: [
+    { tag: 'AbilityLabel', ability: { source: { tag: 'LocationSource', contents: exit.id },
+      type: { tag: 'ActionAbility', actions: 'Move', cost: { tag: 'ActionCost', contents: 1 } } } },
+    { tag: 'EndTurnButton' },
+  ] }, game, 'ai-player', db);
+  const result = ask();
+  assert.equal(result.kind, 'choice');
+  assert.equal(result.options[0].highConsequence, true);
+  assert.match(result.options[0].labelEn, /2 ready enemy.*up to 2\/2 in Enemy phase/);
+  assert.match(result.options[0].labelEn, /no action left for a normal Resign/);
+  assert.equal(result.options[0].answerIndex, 0, 'warning never removes the legal option');
+  ai.remainingActions = 2;
+  const withExitTime = ask();
+  assert.equal(withExitTime.kind, 'choice');
+  assert.match(withExitTime.options[0].labelEn, /1 actions after move/);
+  assert.doesNotMatch(withExitTime.options[0].labelEn, /no action left/);
+  const state = serializeGameState(game, 'ai-player', db);
+  assert.match(state.summaryEn, /Partner: out of play; no rescue/);
+  assert.equal(state.partnerCanAct, false);
+  ally.resigned = false;
+  ally.endedTurn = true;
+  assert.match(serializeGameState(game, 'ai-player', db).summaryEn, /still-legal passive\/reaction support/);
+});
+
 test('public tactical math is unchanged by scenario code and hides unrevealed data', () => {
   const game = buildSampleGame();
   game.skillTest = null;
@@ -372,8 +435,7 @@ test('StateSerializer uses engine-computed stats, calculates skill test win rate
   const kwIds = result.detectedKeywords.map((k) => k.id);
   assert.ok(kwIds.includes('hunter'));
   assert.ok(kwIds.includes('retaliate'));
-  // Crisis detection (agenda 2/3 doom + engaged ready enemy)
-  assert.equal(result.isCrisis, true);
+  assert.equal(result.isCrisis, false, 'ordinary or unknown clock pressure plus one nonlethal enemy');
 });
 
 test('StateSerializer strictly strips hidden deck order, encounter deck, partner hand, facedown cards, and unrevealed location fronts', () => {
