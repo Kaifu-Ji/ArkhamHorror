@@ -21,6 +21,8 @@ export interface AppConfig {
   l0ActionDelayMs: number;
   mirrorChatToGameLog: boolean;
   coachRulesEnabled: boolean;
+  /** Live play routing: 'full' (L0 -> L1 -> English L2, engine fallback), 'hybrid' (engine + key-point L2) or 'heuristic' (engine only). */
+  decisionMode: 'full' | 'hybrid' | 'heuristic';
 
   system1: {
     enabled: boolean;
@@ -178,6 +180,7 @@ export function loadConfig(): AppConfig {
     l0ActionDelayMs: parseNum(process.env.AI_L0_ACTION_DELAY_MS, 500),
     mirrorChatToGameLog: parseBool(process.env.AI_MIRROR_CHAT_TO_LOG, true),
     coachRulesEnabled: parseBool(process.env.AI_COACH_RULES_ENABLED, true),
+    decisionMode: (['full', 'hybrid', 'heuristic'] as const).find((m) => m === process.env.AI_DECISION_MODE?.trim().toLowerCase()) ?? 'full',
 
     system1: {
       enabled: parseBool(process.env.SYSTEM1_ENABLED, Boolean(foundryEndpoint)),

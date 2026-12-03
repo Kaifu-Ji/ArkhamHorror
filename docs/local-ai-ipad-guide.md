@@ -44,6 +44,8 @@ docker compose --env-file .env -f docker-compose.local-ai.yml ps
 
 在 Windows 上使用 Node.js 24，从仓库根目录运行 `npm --prefix ai-teammate ci` 和 `npm --prefix ai-teammate run start:lan`。服务读取本地 `.env` 的模型配置，默认监听 TCP `3110`，与网页版服务独立。启动时会列出 `http://localhost:3110/lan` 和可用的局域网地址。
 
+网页版与局域网陪玩台共用同一套 AI 决策：内部思考与记忆全程英文，只有与你的聊天、行动记录和回合播报用中文。`AI_DECISION_MODE` 默认 `full`（规则直通 → L1 → 英文 L2，任何模型失败都回退到确定性算法引擎的最高分选项，绝不误选结束回合）；设为 `hybrid` 只在危机、Boss/精英敌人、推进场景、遭遇抉择等关键节点调用 L2，设为 `heuristic` 则完全不调用模型（0 费用）。推荐 `SYSTEM2_REASONING_EFFORT=medium`、`SYSTEM2_MAX_TOKENS=4096`。
+
 在桌面游戏里先创建局域网房间，然后用陪玩台扫描房间（或手输主持电脑 IP 和端口），加入、选牌组、入座，再标记准备。游戏由主持人开始。默认「仅提建议」，可切换到「自动协战」或「暂停」；未支持的游戏提示会暂停并显示原因。战术聊天只出现在陪玩台，不写入桌面游戏。
 
 手机和 iPad 必须在同一可信局域网内：打开启动时显示的局域网地址，在本机陪玩台「手机与 iPad 配对」处查看配对码。配对设备可以操作 AI 队友。服务使用局域网 HTTP，不要将端口转发到互联网；若移动设备无法访问，只在 Windows 防火墙的专用网络范围内允许 TCP `3110`。

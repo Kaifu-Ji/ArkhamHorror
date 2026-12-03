@@ -12,6 +12,8 @@ import type {
 import { CardDb } from '../data/cardDb.js';
 import { getPresetDeck, recommendPartnerDeck } from '../data/presetDecks.js';
 import { serializeGameState, type SerializedGameState } from '../translator/stateSerializer.js';
+import { decideLive } from '../brain/liveDecision.js';
+import { SharedBlackboard } from '../brain/heuristic/blackboard.js';
 import { formatQuestion, type FormattedQuestion } from '../translator/choiceFormatter.js';
 import { DecisionRouter } from '../brain/decisionRouter.js';
 import { TacticalMemoryStore } from '../memory/tacticalMemory.js';
@@ -54,6 +56,7 @@ export class AiGameSession {
   private lastSubmittedQuestionKey: string | null = null;
   private notifiedWaitingForPartnerDeck = false;
   private readonly narrator = new TurnNarrator();
+  private readonly blackboard = new SharedBlackboard();
 
   constructor(
     readonly gameId: string,
@@ -580,19 +583,16 @@ export class AiGameSession {
 
       // 4. Route through L0 -> L1 -> L2 Brain
       const isAuto = this.mode === 'auto';
-      const outcome = await this.router.decide(
-        this.gameId,
-        game.scenarioSteps,
-        state,
-        formatted,
-        isAuto,
-        {
+      const outcome = await decideLive({
+        mode: this.config.decisionMode, router: this.router, memoryId: this.gameId, game, playerId: this.playerId,
+        db: this.db, state, question: formatted, autoSubmitted: isAuto, blackboard: this.blackboard,
+        hooks: {
           onActivityChange: (act) => {
             this.activity = act;
             this.emitStatus();
           },
         },
-      );
+      });
 
       // Re-verify board hasn't moved while model was thinking (stale protection!)
       if (this.closed || this.latestGame?.scenarioSteps !== game.scenarioSteps) {

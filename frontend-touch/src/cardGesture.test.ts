@@ -30,3 +30,16 @@ test('the fan is centered for one card and has symmetric arcs for wide hands', (
   assert.equal(fanPose(10, 11)['--fan-angle'], '11deg')
   assert.equal(fanPose(5, 11)['--fan-offset'], '0px')
 })
+
+test('nested Haskell SkillTestMessage (SkillTestCommitCard_ ...) still resolves to a commit drop', () => {
+  const card = { tag: 'PlayerCard', contents: { id: 'card-id', cardCode: '01025', tokens: [] } }
+  const nested = (inner: string) => ({
+    tag: 'TargetLabel', target: { tag: 'CardIdTarget', contents: 'card-id' },
+    messages: [{ tag: 'SkillTestMessage', contents: { tag: inner, contents: ['investigator-id', card] } }],
+  })
+  assert.equal(dropZone(nested('SkillTestCommitCard_'), 'skill'), 'commit')
+  assert.equal(dropZone(nested('SkillTestCommitCard_'), 'asset'), 'commit')
+  assert.equal(dropZone(nested('SkillTestUncommitCard_'), 'skill'), 'use')
+  // Array-wrapped (tuple) nesting is unwrapped too.
+  assert.equal(dropZone({ ...nested('x'), messages: [{ tag: 'SkillTestMessage', contents: [{ tag: 'SkillTestCommitCard_', contents: [] }] }] }, 'event'), 'commit')
+})

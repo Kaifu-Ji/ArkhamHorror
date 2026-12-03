@@ -206,3 +206,24 @@ test('after evading, the engine leaves the location instead of idling next to th
   const d = decideHeuristic({ game, playerId: 'p1', db, question: question([endTurn(0), draw(1), moveTo(2, 'vault')]) })!;
   assert.equal(d.label, '[Move] vault');
 });
+
+test('decideLive: heuristic mode never calls the router; full mode routes through it with the engine fallback hook', async () => {
+  const { decideLive } = await import('../src/brain/liveDecision.js');
+  const game = makeGame();
+  const q = question([endTurn(0), draw(1), moveTo(2, 'vault')]);
+  const calls: string[] = [];
+  const router = {
+    decide: async (_m: string, _s: number, _st: unknown, _q: unknown, _a: boolean, hooks?: { engine?: (q: unknown) => { answerIndex: number | null } | null }) => {
+      calls.push(`decide:${hooks?.engine?.(q)?.answerIndex}`);
+      return { tier: 'L2', answerPayload: q.buildAnswer(1), selectedLabelZh: 'x', reasoningZh: 'x', confidence: null, escalationReason: null, latencyMs: 0, usage: null, model: 'm' };
+    },
+    escalate: async () => { throw new Error('unexpected'); },
+  } as unknown as import('../src/brain/decisionRouter.js').DecisionRouter;
+  const base = { router, memoryId: 'g', game, playerId: 'p1', db, state: {} as SerializedGameState, question: q, autoSubmitted: true, blackboard: new SharedBlackboard() };
+  const h = await decideLive({ ...base, mode: 'heuristic' });
+  assert.equal(h.model, 'heuristic-engine');
+  assert.notEqual(h.answerPayload.tag === 'Answer' && h.answerPayload.contents.choice, 0);
+  assert.equal(calls.length, 0);
+  await decideLive({ ...base, mode: 'full', blackboard: new SharedBlackboard() });
+  assert.match(calls[0], /^decide:[12]$/);
+});

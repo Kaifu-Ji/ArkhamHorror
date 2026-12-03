@@ -117,6 +117,8 @@ services:
       AI_L0_ACTION_DELAY_MS: ${AI_L0_ACTION_DELAY_MS:-500}
       AI_MIRROR_CHAT_TO_LOG: ${AI_MIRROR_CHAT_TO_LOG:-true}
       AI_COACH_RULES_ENABLED: ${AI_COACH_RULES_ENABLED:-true}
+      # full = L0 -> L1 -> English L2 with heuristic-engine fallback; hybrid = engine + key-point L2; heuristic = engine only
+      AI_DECISION_MODE: ${AI_DECISION_MODE:-full}
 
       # System 1 (Microsoft-Decision-1.1 on Azure Foundry)
       SYSTEM1_ENABLED: ${SYSTEM1_ENABLED:-true}
@@ -129,9 +131,9 @@ services:
 
       # System 2 (Swappable: azure-foundry | deepseek | gemini | openai-compatible)
       SYSTEM2_PROVIDER: ${SYSTEM2_PROVIDER:-azure-foundry}
-      SYSTEM2_MAX_TOKENS: ${SYSTEM2_MAX_TOKENS:-1600}
+      SYSTEM2_MAX_TOKENS: ${SYSTEM2_MAX_TOKENS:-4096}
       SYSTEM2_TEMPERATURE: ${SYSTEM2_TEMPERATURE:-0.3}
-      SYSTEM2_REASONING_EFFORT: ${SYSTEM2_REASONING_EFFORT:-low}
+      SYSTEM2_REASONING_EFFORT: ${SYSTEM2_REASONING_EFFORT:-medium}
 
       AZURE_FOUNDRY_ENDPOINT: ${AZURE_FOUNDRY_ENDPOINT:-}
       AZURE_FOUNDRY_API_KEY: ${AZURE_FOUNDRY_API_KEY:-}

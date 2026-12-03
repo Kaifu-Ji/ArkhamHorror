@@ -11,6 +11,8 @@ import { formatQuestion, type FormattedQuestion } from '../translator/choiceForm
 import { serializeGameState, type SerializedGameState } from '../translator/stateSerializer.js';
 import type { AnswerPayload, ArkhamDBDecklist } from '../types/arkham.js';
 import type { PlayMode } from '../types/ai.js';
+import { blackboardFor, decideLive } from '../brain/liveDecision.js';
+import type { SharedBlackboard } from '../brain/heuristic/blackboard.js';
 import { object, type LanRoomInfo } from './lanDiscovery.js';
 import { LanLink } from './lanLink.js';
 import { adaptLanState, lanAnswerRequest, type LanGameState } from './lanStateAdapter.js';
@@ -55,6 +57,7 @@ function readRoom(value: unknown): Room {
 export class LanSession extends EventEmitter {
   readonly peerId = `lan-${randomBytes(6).toString('hex')}`;
   private readonly narrator = new TurnNarrator();
+  private readonly blackboards = new Map<string, SharedBlackboard>();
   private readonly pending = new Map<number, {
     method: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; acked?: boolean;
   }>();
@@ -90,7 +93,7 @@ export class LanSession extends EventEmitter {
     private readonly brain: DecisionRouter,
     private readonly db: CardDb,
     private readonly memory: TacticalMemoryStore,
-    private readonly config: Pick<AppConfig, 'actionDelayMs' | 'l0ActionDelayMs'>,
+    private readonly config: Pick<AppConfig, 'actionDelayMs' | 'l0ActionDelayMs'> & Partial<Pick<AppConfig, 'decisionMode'>>,
   ) { super(); }
 
   private get lobbyMemoryId(): string {
@@ -452,11 +455,15 @@ export class LanSession extends EventEmitter {
           reasoningZh: '使用已选预设牌组，或按其他调查员自动匹配。',
           latencyMs: 0, usage: null, model: null, confidence: null, escalationReason: null,
         }
-        : await this.brain.decide(this.memoryId, table.game.scenarioSteps, state, formatted, this.mode === 'auto', {
-          onActivityChange: (activity) => {
-            if (epoch !== this.decisionEpoch) return;
-            this.activity = activity;
-            this.publish();
+        : await decideLive({
+          mode: this.config.decisionMode ?? 'full', router: this.brain, memoryId: this.memoryId, game: table.game, playerId: table.player,
+          db: this.db, state, question: formatted, autoSubmitted: this.mode === 'auto', blackboard: blackboardFor(this.blackboards, table.game.id),
+          hooks: {
+            onActivityChange: (activity) => {
+              if (epoch !== this.decisionEpoch) return;
+              this.activity = activity;
+              this.publish();
+            },
           },
         });
       if (epoch !== this.decisionEpoch || key !== this.key) return;
