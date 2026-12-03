@@ -262,7 +262,11 @@ export class TacticalMemoryStore {
       plan.priorities.map((goal, i) => `P${i + 1}: ${goal}`).join('\n') + `\nResign policy: ${plan.resignPolicy}` : '';
   }
 
-  formatForPrompt(gameId: string, compact = false, round?: number, partnerCanAct = true, boardKey?: string): string {
+  /**
+   * Decision prompts (default) carry only English lines; human Chinese chat is already distilled into English agreements.
+   * The human-facing chat prompt passes includeChineseChat to see the raw conversation.
+   */
+  formatForPrompt(gameId: string, compact = false, round?: number, partnerCanAct = true, boardKey?: string, includeChineseChat = false): string {
     const mem = this.getOrCreate(gameId);
     const activeAgreements = mem.agreements.filter((a) => a.active);
     const parts: string[] = [];
@@ -289,7 +293,8 @@ export class TacticalMemoryStore {
         `## Agreements with the human teammate (high priority)\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
       );
     }
-    const availableChat = partnerCanAct ? mem.chatHistory : mem.chatHistory.filter((message) => !message.fromAiPartner);
+    const availableChat = (partnerCanAct ? mem.chatHistory : mem.chatHistory.filter((message) => !message.fromAiPartner))
+      .filter((message) => includeChineseChat || isEnglishOnly(message.content));
     if (!compact && availableChat.length > 0) {
       const recentChat = availableChat
         .slice(-6)

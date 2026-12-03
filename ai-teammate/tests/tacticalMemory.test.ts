@@ -36,14 +36,14 @@ test('TacticalMemoryStore persists playbook, agreements, turn plan, and chat his
     const promptText = store2.formatForPrompt('game-42', false);
     assert.match(promptText, /Protect Daisy first/);
     assert.match(promptText, /Play Machete/);
-    assert.match(promptText, /## Recent chat/);
+    assert.ok(!/[\u3400-\u9fff]/.test(promptText), 'decision prompt memory is English-only');
+    assert.match(store2.formatForPrompt('game-42', false, undefined, true, undefined, true), /## Recent chat[\s\S]*先帮我清怪/);
     // Decision-chain memory refuses CJK plans/playbooks; only human chat lines may carry Chinese.
     store2.setActiveTurnPlan('game-42', '1. 打出大砍刀', 1);
     store2.setDeckPlaybook('game-42', '罗兰负责近战');
     assert.match(store2.getOrCreate('game-42').activeTurnPlan, /Play Machete/);
     assert.match(store2.getOrCreate('game-42').deckPlaybook, /Roland clears enemies/);
-    const headers = store2.formatForPrompt('game-42', false).split('\n').filter((line) => !/^(?:Human teammate|Me \(AI\)|AI partner|System):/.test(line));
-    assert.ok(headers.every((line) => !/[\u3400-\u9fff]/.test(line)), headers.join('\n'));
+    assert.ok(!/[\u3400-\u9fff]/.test(store2.formatForPrompt('game-42', false)));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

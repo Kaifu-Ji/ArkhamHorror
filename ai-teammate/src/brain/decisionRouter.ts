@@ -577,7 +577,7 @@ export class DecisionRouter {
       };
     }
 
-    const memorySection = this.memoryStore.formatForPrompt(gameId, false);
+    const memorySection = this.memoryStore.formatForPrompt(gameId, false, undefined, true, undefined, true);
     const keywordSection = state ? formatKeywordGlossaryEn(state.detectedKeywords) : '';
 
     const systemPrompt = [

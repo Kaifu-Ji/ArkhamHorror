@@ -271,7 +271,7 @@ export function serializeGameState(
 
   lines.push(`## Scenario & Turn`);
   lines.push(
-    `Scenario: ${scenarioNameEn} (${scenarioNameZh}) | Phase: ${phaseEn} | Active Investigator: ${activeNameEn} | Step: ${game.scenarioSteps}`,
+    `Scenario: ${scenarioNameEn} | Phase: ${phaseEn} | Active Investigator: ${activeNameEn} | Step: ${game.scenarioSteps}`,
   );
   lines.push(
     `Global Clock: Total Doom=${totalBoardDoom(game)} | Investigator Total Clues=${game.totalClues ?? 0} | Encounter Deck Remaining=${game.encounterDeckSize ?? '?'}`,
