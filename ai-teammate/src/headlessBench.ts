@@ -10,6 +10,7 @@ import { CardDb, normalizeCardCode } from './data/cardDb.js';
 import { PRESET_DECKS } from './data/presetDecks.js';
 import { decideHeuristic, type Ambiguity, type HeuristicCandidate } from './brain/heuristic/heuristicEngine.js';
 import { SharedBlackboard } from './brain/heuristic/blackboard.js';
+import type { EscalationReason } from './brain/heuristic/escalation.js';
 import { formatQuestion, type FormattedQuestion } from './translator/choiceFormatter.js';
 import { tokenCount } from './translator/tokens.js';
 import { hasCampaignUpgrade, planCampaignUpgrade, questionGuard } from './dualAiRunner.js';
@@ -31,7 +32,7 @@ export interface BenchDecision {
   label: string;
   reason: string;
   tier: 'L0' | 'H' | 'L2' | 'H-fallback';
-  ambiguity?: Ambiguity;
+  ambiguity?: Ambiguity | EscalationReason;
   ranked?: HeuristicCandidate[];
   usd?: number;
   ms?: number;
@@ -100,9 +101,12 @@ function campaignFacts(game: RawGame) {
   const values: Record<string, string[]> = {};
   const rs = log?.recordedSets;
   const entries: Array<[string, unknown]> = Array.isArray(rs) ? rs as Array<[string, unknown]> : rs && typeof rs === 'object' ? Object.entries(rs) : [];
-  const name = (k: unknown) => typeof k === 'string' ? k : k && typeof k === 'object' && 'tag' in k ? String((k as { tag: unknown }).tag) : JSON.stringify(k);
+  const name = (k: unknown): string => typeof k === 'string' ? k
+    : k && typeof k === 'object' && 'contents' in k && typeof (k as { contents: unknown }).contents === 'string' ? (k as { contents: string }).contents
+      : k && typeof k === 'object' && 'tag' in k ? String((k as { tag: unknown }).tag) : JSON.stringify(k);
   const item = (x: unknown): string => typeof x === 'string' ? x
-    : x && typeof x === 'object' && 'contents' in x ? item((x as { contents: unknown }).contents) : JSON.stringify(x);
+    : x && typeof x === 'object' && 'recordVal' in x ? item((x as { recordVal: unknown }).recordVal)
+      : x && typeof x === 'object' && 'contents' in x ? item((x as { contents: unknown }).contents) : JSON.stringify(x);
   for (const [key, list] of entries) {
     const arr = Array.isArray(list) ? list : [];
     sets[name(key)] = arr.length;
@@ -398,7 +402,9 @@ export async function main(argv = process.argv.slice(2), makeDecider?: (db: Card
     trace: { type: 'boolean', default: false },
     headless: { type: 'boolean', default: true },
     'max-usd': { type: 'string', default: '3' },
-    'max-l2-share': { type: 'string', default: '0.12' },
+    'max-l2-share': { type: 'string', default: '0.3' },
+    'low-priority-share': { type: 'string', default: '0.08' },
+    'max-usd-per-scenario': { type: 'string' },
   } });
   const mode = values.mode as BenchMode;
   if (mode !== 'heuristic' && mode !== 'hybrid') throw new Error('--mode must be heuristic or hybrid');
@@ -415,7 +421,10 @@ export async function main(argv = process.argv.slice(2), makeDecider?: (db: Card
   const blackboards = new Map<string, SharedBlackboard>();
   const decider = mode === 'heuristic' ? heuristicDecider(db, blackboards)
     : makeDecider ? await makeDecider(db, dir)
-      : (await import('./hybridDecider.js')).createHybridDecider(db, dir, { maxUsd: Number(values['max-usd']), maxL2Share: Number(values['max-l2-share']) });
+      : (await import('./hybridDecider.js')).createHybridDecider(db, dir, {
+        maxUsd: Number(values['max-usd']), maxL2Share: Number(values['max-l2-share']), lowPriorityShare: Number(values['low-priority-share']),
+        perScenarioUsd: values['max-usd-per-scenario'] ? Number(values['max-usd-per-scenario']) : undefined,
+      });
   console.log(`[bench] ${mode} x${runs} ${difficulty} concurrency ${concurrency} backends ${bases.map((b) => b.origin).join(',')} -> ${dir}`);
   const results: RunResult[] = [];
   let next = 0;

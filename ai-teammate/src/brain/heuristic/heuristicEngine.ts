@@ -37,6 +37,8 @@ export interface HeuristicDecision {
   ambiguity: Ambiguity;
   /** Score gap between the best and second-best candidate (Infinity when unique). */
   margin: number;
+  /** Records blackboard side effects for the option actually submitted. */
+  commit?: (answerIndex: number) => void;
 }
 
 export interface HeuristicInput {
@@ -45,6 +47,8 @@ export interface HeuristicInput {
   question: FormattedQuestion;
   db: CardDb;
   blackboard?: SharedBlackboard;
+  /** When false, the caller records the finally submitted option via HeuristicDecision.commit. */
+  record?: boolean;
 }
 
 type Act =
@@ -289,6 +293,11 @@ function engageValue(ctx: Ctx, enemyId: string) {
   const enemy = ctx.game.enemies[enemyId];
   if (!enemy) return { score: -3, why: 'unknown enemy' };
   if (enemy.exhausted) return { score: -4, why: 'exhausted enemy is harmless until it readies' };
+  {
+    // Never volunteer to take an attack that leaves us at or below one health/sanity.
+    const s = enemyStats(enemy, ctx.db);
+    if (remainingHealth(ctx.me) - s.damage <= 1 || remainingSanity(ctx.me) - s.horror <= 1) return { score: -25, why: 'engaging would leave me one hit from defeat' };
+  }
   const mates = teammates(ctx.game, ctx.me).filter((m) => isEngaged(enemy, m));
   if (mates.length) {
     const better = mates.every((m) => skillValue(ctx.me, 'combat') > skillValue(m, 'combat') || remainingHealth(m) <= 2);
@@ -365,6 +374,10 @@ function moveValue(ctx: Ctx, dest: string | undefined, opt: FormattedOption) {
   if (h.teammates && h.clues <= 1 && h.enemyValue === 0) score -= 2;
   // Non-fighters step away from enemies (including ones just evaded) toward an enemy-free location.
   if (ctx.fight < 0.8 && enemiesAt(ctx.game, ctx.here).length && !enemiesAt(ctx.game, dest).length) score += 5;
+  // After a successful evade the enemy readies and re-engages at upkeep if we stay: leave unless clues hold us here.
+  const evadedHere = enemiesAt(ctx.game, ctx.here).some((e) => e.exhausted && !e.engagedInvestigators?.length && !isEngaged(e, ctx.me));
+  const readyAtDest = enemiesAt(ctx.game, dest).some((e) => !e.exhausted);
+  if (evadedHere && !readyAtDest) score += locationClues(ctx.game.locations[ctx.here ?? '']) > 0 && ctx.fight < 0.8 ? 4 : 9;
   if (opt.highConsequence) score -= 5;
   return { score, why: `move potential ${next.toFixed(1)} vs here ${cur.toFixed(1)}` };
 }
@@ -849,15 +862,17 @@ export function decideHeuristic(input: HeuristicInput): HeuristicDecision | null
   const ranked = rankChoice(scored);
   const best = ranked[0];
   const opt = question.options.find((o) => o.answerIndex === best.answerIndex)!;
-  bb.recordExecuted(`${sig}|${opt.labelEn}`);
-  if (question.category === 'mulligan' && infos.find((i) => i.opt === opt)?.act !== 'pass') {
-    bb.pick(`mulligan:${game.id}:${me.id}`, infos.find((i) => i.opt === opt)?.cardId ?? opt.labelEn);
-  }
-  if (question.category === 'action_turn') {
-    const info = infos.find((i) => i.opt === opt);
-    if (info?.enemyId && (info.act === 'fight' || info.act === 'engage')) bb.claimEnemy(info.enemyId, me.id);
-  }
+  // Blackboard side effects follow the option actually submitted (the engine's or an L2 override).
+  const commit = (answerIndex: number) => {
+    const chosen = infos.find((i) => i.opt.answerIndex === answerIndex);
+    if (!chosen) return;
+    bb.recordExecuted(`${sig}|${chosen.opt.labelEn}`);
+    if (question.category === 'mulligan' && chosen.act !== 'pass') bb.pick(`mulligan:${game.id}:${me.id}`, chosen.cardId ?? chosen.opt.labelEn);
+    if (question.category === 'action_turn' && chosen.enemyId && (chosen.act === 'fight' || chosen.act === 'engage')) bb.claimEnemy(chosen.enemyId, me.id);
+  };
+  if (input.record !== false) commit(best.answerIndex);
   return {
+    commit,
     answerPayload: question.buildAnswer(best.answerIndex),
     label: opt.labelEn,
     labelZh: opt.labelZh,

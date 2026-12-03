@@ -160,3 +160,49 @@ test('offline replay: captured Magnifying Glass return-to-hand loop boards never
     assert.match(d.label, expected, `step ${step}: ${d.label}`);
   }
 });
+
+test('smart hybrid triggers: key enemy near escalates fights; crisis and mulligan escalate; quiet board stays algorithmic', async () => {
+  const { escalationTrigger, tacticalBrief, isKeyEnemy } = await import('../src/brain/heuristic/escalation.js');
+  const bossDb = CardDb.fromInMemory([
+    { code: '90001', name: 'Fighter', type_code: 'investigator' }, { code: '90002', name: 'Seeker', type_code: 'investigator' },
+    { code: '90010', name: 'Hall', type_code: 'location', shroud: 2 }, { code: '90011', name: 'Vault', type_code: 'location', shroud: 1, clues: 2 },
+    { code: '90050', name: 'Brute Lord', type_code: 'enemy', traits: 'Monster. Elite.', health: 6, enemy_fight: 4, enemy_evade: 4, enemy_damage: 2, enemy_horror: 2, text: 'Hunter. Retaliate.' },
+  ], []);
+  const quiet = makeGame();
+  const q = question([endTurn(0), draw(1), moveTo(2, 'vault')]);
+  const dq = decideHeuristic({ game: quiet, playerId: 'p1', db: bossDb, question: q, record: false })!;
+  assert.equal(escalationTrigger(quiet, quiet.investigators.f, q, { ...dq, ambiguity: 'none' }, bossDb), null);
+  const boss = makeGame({ enemies: { b: { id: 'b', cardCode: '90050', placement: { tag: 'AtLocation', contents: 'vault' }, exhausted: false } } } as Partial<RawGame>);
+  assert.ok(isKeyEnemy(boss.enemies.b, bossDb));
+  const db2 = decideHeuristic({ game: boss, playerId: 'p1', db: bossDb, question: q, record: false })!;
+  assert.equal(escalationTrigger(boss, boss.investigators.f, q, db2, bossDb)?.reason, 'boss_fight');
+  const hurt = makeGame();
+  hurt.investigators.f.tokens = { Damage: 7 };
+  const dh = decideHeuristic({ game: hurt, playerId: 'p1', db: bossDb, question: q, record: false })!;
+  assert.equal(escalationTrigger(hurt, hurt.investigators.f, q, dh, bossDb)?.reason, 'crisis');
+  const mq = question([opt(0, 'Done With Mulligan', 'pass', { tag: 'Done' }), opt(1, 'Discard / Mulligan X', 'other', { tag: 'TargetLabel' })], 'mulligan');
+  const dm = decideHeuristic({ game: quiet, playerId: 'p1', db: bossDb, question: mq, record: false })!;
+  assert.equal(escalationTrigger(quiet, quiet.investigators.f, mq, dm, bossDb)?.reason, 'mulligan');
+  const brief = tacticalBrief(boss, boss.investigators.f, bossDb);
+  assert.match(brief, /effective will 3 int 2 com 4 agi 2/);
+  assert.match(brief, /Key enemies[\s\S]*Brute Lord @Vault: fight 4, evade 4, HP left 6, attack 2dmg\/2hor, hunter\/retaliate\/elite/);
+  assert.match(brief, /if it attacks Fighter: HP 7 SAN 4; if it attacks Seeker: HP 4 SAN 7/);
+  assert.ok(!/[\u3400-\u9fff]/.test(brief));
+  // Engine never volunteers to engage an enemy whose single attack leaves it one hit from defeat.
+  const frail = makeGame({ enemies: { b: { id: 'b', cardCode: '90050', placement: { tag: 'AtLocation', contents: 'hall' }, exhausted: false } } } as Partial<RawGame>);
+  frail.investigators.f.tokens = { Horror: 3 };
+  const engage = opt(1, 'Engage Brute Lord', 'action', { tag: 'EngageLabel', enemyId: 'b' });
+  const de = decideHeuristic({ game: frail, playerId: 'p1', db: bossDb, question: question([endTurn(0), engage]) })!;
+  assert.match(de.ranked.find((r) => r.label === 'Engage Brute Lord')!.why, /one hit from defeat/);
+});
+
+test('after evading, the engine leaves the location instead of idling next to the exhausted enemy', () => {
+  const game = makeGame({
+    enemies: { e1: { id: 'e1', cardCode: '90020', placement: { tag: 'AtLocation', contents: 'hall' }, exhausted: true, engagedInvestigators: [] } },
+  } as Partial<RawGame>);
+  game.investigators.f.combat = 2;
+  game.locations.door.revealed = true;
+  game.locations.vault.tokens = { Clue: 2 };
+  const d = decideHeuristic({ game, playerId: 'p1', db, question: question([endTurn(0), draw(1), moveTo(2, 'vault')]) })!;
+  assert.equal(d.label, '[Move] vault');
+});

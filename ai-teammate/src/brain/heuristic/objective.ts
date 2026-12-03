@@ -34,7 +34,12 @@ export function actObjective(game: RawGame, db: CardDb): ActObjective {
       if (mentions(text, db.getCardNameEn(loc.cardCode))) objective.locations.add(loc.id);
     }
     for (const enemy of liveEnemies(game)) {
+      const ecard = db.getCardEn(enemy.cardCode);
       if (mentions(text, db.getCardNameEn(enemy.cardCode))) objective.enemies.add(enemy.id);
+      // Act text that names an enemy trait (e.g. "[[Trait]] enemies") makes every such enemy an objective.
+      for (const m of text.matchAll(/\[\[([^\]]+)\]\]\s+enem/gi)) {
+        if (new RegExp(`\\b${m[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(ecard?.traits ?? '')) objective.enemies.add(enemy.id);
+      }
     }
   }
   objective.cluesReady = objective.cluesNeeded > 0 && objective.cluesHeld >= objective.cluesNeeded;

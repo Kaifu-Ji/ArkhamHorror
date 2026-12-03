@@ -6,6 +6,7 @@ import {
   locationShroud, remainingHealth, remainingSanity, skillValue, teammates,
 } from './board.js';
 import { passProbability, type TokenModel } from './odds.js';
+import { tokenCount } from '../../translator/tokens.js';
 import type { ActObjective } from './objective.js';
 
 export interface LocationHeat {
@@ -55,6 +56,9 @@ export function buildHeatmap(game: RawGame, me: RawInvestigator, db: CardDb, fac
       if (engagedMate) enemyValue += t * (fight >= 0.8 ? 2.5 : 0.6);
       else if (!s.aloof) enemyValue += t * (fight >= 0.8 ? 1.2 : 0);
       if (objective?.enemies.has(enemy.id)) enemyValue += fight >= 0.8 ? 12 : 4;
+      // Doom on an enemy is agenda clock: hunting it down is worth a detour for anyone who can fight.
+      const doom = tokenCount(enemy.tokens, 'Doom');
+      if (doom > 0 && !s.aloof) enemyValue += doom * (fight >= 0.8 ? 5 : 1.5);
     }
     let hunterRisk = 0;
     for (const connected of loc.connectedLocations ?? []) {
