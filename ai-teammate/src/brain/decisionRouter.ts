@@ -25,13 +25,22 @@ export interface BrainDecisionOutcome {
   tier: BrainTier;
   answerPayload: AnswerPayload;
   selectedLabelZh: string;
+  /** Human-facing Chinese display line (template only; never fed back into decision prompts). */
   reasoningZh: string;
+  /** Internal English rationale from the deciding tier. */
+  reasonEn?: string;
   chatCalloutZh?: string;
   confidence: number | null;
   escalationReason: string | null;
   latencyMs: number;
   usage: TokenUsage | null;
   model: string | null;
+}
+
+/** Deterministic engine advice used for hybrid escalation context and as the failure fallback. */
+export interface EngineAdvice {
+  answerIndex: number | null;
+  notesEn: string;
 }
 
 export interface ChatTurnResult {
@@ -45,6 +54,8 @@ export interface ChatTurnResult {
 
 export interface DecisionRouterHooks {
   onActivityChange?: (activity: 'thinking_l1' | 'planning_l2') => void;
+  /** Heuristic engine advisor; when present it replaces the risk-sorted fallback on any L1/L2 failure. */
+  engine?: (question: FormattedQuestion) => EngineAdvice | null;
 }
 
 export class DecisionRouter {
@@ -86,22 +97,22 @@ export class DecisionRouter {
         [
           {
             role: 'system',
-            content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nYou are an experienced Arkham Horror LCG cooperative AI teammate. Analyze the 2-player investigator pairing and current scenario, then output valid JSON with concise Chinese text using the Chinese names from the glossary:\n{"scenario_goal_zh": "...", "deck_playbook_zh": "..."}`,
+            content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nYou are an experienced Arkham Horror LCG cooperative AI teammate. Analyze the 2-player investigator pairing and current scenario, then output valid JSON in concise English:\n{"scenario_goal_en": "...", "deck_playbook_en": "..."}`,
           },
           {
             role: 'user',
-            content: `Generate a concise opening cooperation playbook (max 160 Chinese characters) and a 1-sentence scenario goal. Use the own unordered decklist and applicable preset guidance to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Verify against available cards and legal options; do not infer draw order or your partner's deck.\n\n${mem.pilotingGuideEn ?? ''}\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
+            content: `Generate a concise opening cooperation playbook (max 60 English words) and a 1-sentence scenario goal. Use the own unordered decklist and applicable preset guidance to name mulligan targets, setup/economy priorities and any key combo or weakness risk. Verify against available cards and legal options; do not infer draw order or your partner's deck.\n\n${mem.pilotingGuideEn ?? ''}\n\n${state.ownDeckForOpening ?? ''}\n\n${state.summaryEn}`,
           },
         ],
         { jsonMode: true, maxTokens: 500, quick: true, purpose: 'opening' },
       );
 
       const parsed = extractJsonObject<{
-        scenario_goal_zh?: string;
-        deck_playbook_zh?: string;
+        scenario_goal_en?: string;
+        deck_playbook_en?: string;
       }>(res.text);
-      if (parsed.deck_playbook_zh) {
-        this.memoryStore.setDeckPlaybook(gameId, parsed.deck_playbook_zh, parsed.scenario_goal_zh);
+      if (parsed.deck_playbook_en) {
+        this.memoryStore.setDeckPlaybook(gameId, parsed.deck_playbook_en, parsed.scenario_goal_en);
       }
     } catch (err) {
       console.warn('[DecisionRouter] Opening playbook generation failed (non-fatal):', err);
@@ -141,6 +152,7 @@ export class DecisionRouter {
     if (question.kind === 'unsupported' || question.kind === 'deck') {
       throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
     }
+    this.engine = hooks?.engine;
     const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
     this.roundMemory.observeBoard(gameId, version);
     if (question.kind === 'choice' && question.category === 'skill_commit') {
@@ -295,11 +307,39 @@ export class DecisionRouter {
     return null;
   }
 
+  private engine?: (question: FormattedQuestion) => EngineAdvice | null;
+
+  /**
+   * Hybrid escalation: the deterministic engine already ranked the options; L2 sees that ranking as
+   * reference and decides. Any L2 failure falls back to the engine's top pick.
+   */
+  async escalate(
+    gameId: string,
+    scenarioSteps: number,
+    state: SerializedGameState,
+    question: FormattedChoiceQuestion,
+    reason: string,
+    engine: (question: FormattedQuestion) => EngineAdvice | null,
+  ): Promise<BrainDecisionOutcome> {
+    this.engine = engine;
+    const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
+    this.roundMemory.observeBoard(gameId, version);
+    const outcome = await this.decideChoiceWithL2(gameId, state, question, reason, undefined, version, engine(question)?.notesEn);
+    this.recordOutcome(gameId, scenarioSteps, state, question, outcome, true);
+    return outcome;
+  }
+
   private safestFallback(question: FormattedChoiceQuestion, hint?: SystemOneResult) {
+    const advice = this.engine?.(question);
+    const engineOpt = advice?.answerIndex != null ? question.options.find((o) => o.answerIndex === advice.answerIndex) : undefined;
+    if (engineOpt) return engineOpt;
+    const actionable = question.options.some((o) => o.kind !== 'end_turn' && !o.lethalOpportunityAttack && !o.earlyResign);
     const candidates = question.options.map((option, i) => ({
       option,
       risk: (option.lethalOpportunityAttack ? 8 : option.opportunityAttack ? 2 : 0) +
-        (option.earlyResign ? 4 : 0) + (option.highConsequence ? 6 : 0),
+        (option.earlyResign ? 4 : 0) + (option.highConsequence ? 6 : 0) +
+        // Ending the turn forfeits every remaining action; never treat it as the "safe" default.
+        (option.kind === 'end_turn' && actionable ? 5 : 0),
       probability: hint?.probabilities[`opt_${i}`] ?? (hint?.chosenAnswerIndex === option.answerIndex ? hint.topProbability : 0),
       confirmation: ['pass', 'apply_results', 'start_test'].includes(option.kind) ? 1 : 0,
     })).sort((a, b) => a.risk - b.risk || b.probability - a.probability || b.confirmation - a.confirmation);
@@ -314,6 +354,7 @@ export class DecisionRouter {
     escalationReason: string,
     s1Hint?: SystemOneResult,
     version?: string,
+    engineNotesEn?: string,
   ): Promise<BrainDecisionOutcome> {
     if (!this.system2.isConfigured) {
       const fallbackOpt = this.safestFallback(question, s1Hint);
@@ -321,7 +362,8 @@ export class DecisionRouter {
         tier: 'L2',
         answerPayload: question.buildAnswer(fallbackOpt.answerIndex),
         selectedLabelZh: fallbackOpt.labelZh,
-        reasoningZh: `未配置 System 2 API 密钥，使用安全兜底选项「${fallbackOpt.labelZh}」。`,
+        reasoningZh: `未配置 System 2，采用引擎兜底选项「${fallbackOpt.labelZh}」。`,
+        reasonEn: 'System 2 not configured; engine fallback.',
         confidence: null,
         escalationReason,
         latencyMs: 0,
@@ -343,15 +385,10 @@ export class DecisionRouter {
 
     const systemPrompt = [
       PERMANENT_TACTICAL_GUIDE_EN,
-      `## Output Rules (en_state_zh_chat)
-- Reason carefully in English about Arkham Horror LCG rules, chaos bag math, Attack of Opportunity, action economy, and partner agreements.
+      `## Output Rules
+- Reason in English about Arkham Horror LCG rules, chaos bag math, Attacks of Opportunity, action economy, and partner agreements.
 - Output STRICT valid JSON only:
-{
-  "choice_index": <exact integer index in brackets from Legal Options>,
-  "reasoning_zh": "<1-2 concise, natural Chinese sentences explaining WHY to your human teammate, using the Chinese UI card/location names from the glossary>",
-  "turn_plan_zh": "<if this is the start of your Investigation turn or the plan changed, a brief Chinese plan within remaining actions; otherwise empty string>",
-  "chat_callout_zh": "<optional <=45 char natural Chinese table-talk callout ONLY for notable plays like killing a monster, warning about doom, or acknowledging a directive; otherwise empty string>"
-}`,
+{"choice_index": <exact integer index in brackets from Legal Options>, "reason_en": "<one short English sentence>"}`,
       macro ? `Include a "round_claims" JSON object with "situationBrief" (one sentence), "priorities" (3 short strings: P1 the result and cost, P2 who acts and how the other can actually help, P3 failure contingency), and "resignPolicy" ("DO_NOT_RESIGN" by default, "RESIGN_IF_LETHAL" for unavoidable defeat, "SAFE_RESIGN_OK" only for a verified terminal deadline and no better result). These are proposed plans, not changes to the board. Choose the current legal answer (turn order or a first action) in the SAME reply. Never include private hand/deck information in the shared claims.` : '',
     ]
       .filter(Boolean)
@@ -370,45 +407,33 @@ export class DecisionRouter {
       s1Hint
         ? `## System 1 Preliminary Signal (escalated because: ${escalationReason})\nSystem 1 leaned toward index ${s1Hint.chosenAnswerIndex} (confidence ${s1Hint.confidence.toFixed(2)}, risk ${s1Hint.riskScore.toFixed(1)}/4). Re-evaluate independently.`
         : '',
+      engineNotesEn ? `## Deterministic Engine Analysis (reference only; escalated because: ${escalationReason})\n${engineNotesEn}` : '',
       `## Legal Options (choose one exact bracketed integer)\n${optionLines}`,
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    const res = await this.system2.complete(
-      [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      { jsonMode: true, purpose: macro ? 'macro' : 'tactical' },
-    );
-
     let chosenOpt = this.safestFallback(question, s1Hint);
-    let reasoningZh = 'L2 战术规划完成。';
-    let turnPlanZh = '';
-    let chatCalloutZh = '';
-
+    let reasonEn = 'L2 tactical decision.';
+    let res: Awaited<ReturnType<System2Client['complete']>> | undefined;
     try {
+      res = await this.system2.complete(
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        { jsonMode: true, purpose: macro ? 'macro' : 'tactical' },
+      );
       const parsed = extractJsonObject<{
         choice_index?: number;
-        reasoning_zh?: string;
-        turn_plan_zh?: string;
-        chat_callout_zh?: string;
+        reason_en?: string;
         round_claims?: Partial<RoundPriorityStack>;
       }>(res.text);
 
       const choice = question.options.find((o) => o.answerIndex === parsed.choice_index);
       if (!choice) throw new Error('System 2 did not choose a legal index');
       chosenOpt = choice;
-      if (typeof parsed.reasoning_zh === 'string' && parsed.reasoning_zh.trim()) {
-        reasoningZh = parsed.reasoning_zh.trim();
-      }
-      if (typeof parsed.turn_plan_zh === 'string' && parsed.turn_plan_zh.trim()) {
-        turnPlanZh = parsed.turn_plan_zh.trim();
-      }
-      if (typeof parsed.chat_callout_zh === 'string' && parsed.chat_callout_zh.trim()) {
-        chatCalloutZh = parsed.chat_callout_zh.trim();
-      }
+      if (typeof parsed.reason_en === 'string' && parsed.reason_en.trim()) reasonEn = parsed.reason_en.trim().slice(0, 300);
       if (macro && version && this.roundMemory.isCurrentBoard(gameId, version)) {
         const claims = parsed.round_claims;
         const attempt = this.roundMemory.getOrCreate(gameId).roundAssessment;
@@ -427,24 +452,20 @@ export class DecisionRouter {
         }
       }
     } catch (err) {
-      reasoningZh = `L2 响应解析回退，采用风险较低的合法选项（${err instanceof Error ? err.message.slice(0, 60) : 'parse error'}）。`;
-    }
-
-    if (turnPlanZh && (!version || this.roundMemory.isCurrentBoard(gameId, version))) {
-      this.memoryStore.setActiveTurnPlan(gameId, turnPlanZh, state.roundHint, state.assessment?.boardKey);
+      reasonEn = `L2 failed (${err instanceof Error ? err.message.slice(0, 80) : 'error'}); engine fallback.`;
     }
 
     return {
       tier: 'L2',
       answerPayload: question.buildAnswer(chosenOpt.answerIndex),
       selectedLabelZh: chosenOpt.labelZh,
-      reasoningZh,
-      chatCalloutZh: chatCalloutZh || undefined,
+      reasoningZh: `L2 决策：选择「${chosenOpt.labelZh}」。`,
+      reasonEn,
       confidence: s1Hint?.confidence ?? null,
       escalationReason,
-      latencyMs: res.latencyMs + (s1Hint?.latencyMs ?? 0),
-      usage: combineUsage(s1Hint?.usage ?? null, res.usage),
-      model: res.model,
+      latencyMs: (res?.latencyMs ?? 0) + (s1Hint?.latencyMs ?? 0),
+      usage: combineUsage(s1Hint?.usage ?? null, res?.usage ?? null),
+      model: res?.model ?? 'engine-fallback',
     };
   }
 
@@ -483,7 +504,7 @@ export class DecisionRouter {
       [
         {
           role: 'system',
-          content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nRead the named payment type before choosing an amount. Weapon uses/charges/ammo come from the asset, not the investigator's resources. For an optional damage/accuracy boost, pay the weapon use against 2+ HP if it saves a likely attack or prevents dangerous Retaliate; skip against a safe 1-HP target already within unboosted lethal range. If target selection comes next, plan for the plausible intended enemy without claiming it is selected. Never count damage before the attack resolves. Other costs follow their printed effects. Output strict JSON with exact integer allocations obeying every slot's [min, max] and the total constraint:\n{"amounts": {"<choiceId>": <int>, ...}, "reasoning_zh": "<1-2 concise Chinese sentences using Chinese UI card names>"}`,
+          content: `${PERMANENT_TACTICAL_GUIDE_EN}\n\nRead the named payment type before choosing an amount. Weapon uses/charges/ammo come from the asset, not the investigator's resources. For an optional damage/accuracy boost, pay the weapon use against 2+ HP if it saves a likely attack or prevents dangerous Retaliate; skip against a safe 1-HP target already within unboosted lethal range. If target selection comes next, plan for the plausible intended enemy without claiming it is selected. Never count damage before the attack resolves. Other costs follow their printed effects. Output strict JSON with exact integer allocations obeying every slot's [min, max] and the total constraint:\n{"amounts": {"<choiceId>": <int>, ...}, "reason_en": "<one short English sentence>"}`,
         },
         {
           role: 'user',
@@ -494,17 +515,17 @@ export class DecisionRouter {
     );
 
     let chosenAmounts = fallback;
-    let reasoningZh = 'L2 完成数量分配。';
+    let reasonEn = 'L2 amount allocation.';
     try {
       const parsed = extractJsonObject<{
         amounts?: Record<string, number>;
-        reasoning_zh?: string;
+        reason_en?: string;
       }>(res.text);
       if (parsed.amounts) {
         const validated = validateAmountsSelection(question.slots, question.target, parsed.amounts);
         if (validated) chosenAmounts = validated;
       }
-      if (parsed.reasoning_zh?.trim()) reasoningZh = parsed.reasoning_zh.trim();
+      if (parsed.reason_en?.trim()) reasonEn = parsed.reason_en.trim().slice(0, 300);
     } catch {
       // keep fallback
     }
@@ -521,7 +542,8 @@ export class DecisionRouter {
       tier: 'L2',
       answerPayload: question.buildAnswer(chosenAmounts),
       selectedLabelZh: `分配（${summaryStr}）`,
-      reasoningZh,
+      reasoningZh: `L2 数量分配（${summaryStr}）。`,
+      reasonEn,
       confidence: null,
       escalationReason,
       latencyMs: res.latencyMs,
@@ -560,16 +582,15 @@ export class DecisionRouter {
 
     const systemPrompt = [
       PERMANENT_TACTICAL_GUIDE_EN,
-      `## Role & Output Rules (en_state_zh_chat)
+      `## Role & Output Rules
 You are the human player's cooperative AI teammate in Arkham Horror: The Card Game.
-- Respond like a skilled, friendly, tactical Chinese Arkham LCG partner.
-- Always refer to cards, investigators, enemies, and locations using their Chinese UI names from the Card Name Glossary.
-- If the human teammate gives a tactical directive, coordination plan, or division of labor (e.g., "别管这只怪，帮我闪避，我去拿书房线索"), extract it as a clear, concise Chinese agreement to persist in TacticalMemory.
+- Reply to the human in natural, concise Chinese, referring to cards by the Chinese UI names in the Card Name Glossary.
+- Everything stored for later decisions stays in English: if the human gives a tactical directive, coordination plan, or division of labor, extract it as one concise English agreement.
 - Return STRICT JSON only:
 {
   "reply_zh": "<natural, concise Chinese tactical reply (2-4 sentences) addressing their message with concrete board facts>",
-  "agreement_zh": "<1 concise Chinese rule/agreement to remember if the user gave a directive or agreed plan; otherwise null>",
-  "updated_turn_plan_zh": "<if your upcoming turn plan should change based on this discussion, write the updated concise Chinese plan; otherwise null>",
+  "agreement_en": "<1 concise English rule/agreement to remember if the user gave a directive or agreed plan; otherwise null>",
+  "updated_turn_plan_en": "<if your upcoming turn plan should change based on this discussion, a concise English plan; otherwise null>",
   "in_game_callout_zh": "<optional short <=50 char Chinese summary to mirror into the Arkham game log; otherwise null>"
 }`,
     ]
@@ -578,6 +599,7 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
 
     const userPrompt = [
       state ? state.summaryEn : '## Game State\nGame is currently in lobby / setup phase.',
+      state?.glossaryLines.length ? `## Card Name Glossary (for the Chinese reply only)\n${state.glossaryLines.join(' | ')}` : '',
       keywordSection,
       memorySection ? `## Existing Tactical Memory\n${memorySection}` : '',
       `## Human Partner's Message (Chinese)\n${userMessage}`,
@@ -601,17 +623,17 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
     try {
       const parsed = extractJsonObject<{
         reply_zh?: string;
-        agreement_zh?: string | null;
-        updated_turn_plan_zh?: string | null;
+        agreement_en?: string | null;
+        updated_turn_plan_en?: string | null;
         in_game_callout_zh?: string | null;
       }>(res.text);
       if (parsed.reply_zh?.trim()) replyZh = parsed.reply_zh.trim();
-      if (parsed.agreement_zh && parsed.agreement_zh.trim()) {
-        agreementAdded = parsed.agreement_zh.trim();
+      if (parsed.agreement_en && parsed.agreement_en.trim()) {
+        agreementAdded = parsed.agreement_en.trim();
         this.memoryStore.addAgreement(gameId, agreementAdded, userMessage);
       }
-      if (parsed.updated_turn_plan_zh && parsed.updated_turn_plan_zh.trim()) {
-        updatedTurnPlan = parsed.updated_turn_plan_zh.trim();
+      if (parsed.updated_turn_plan_en && parsed.updated_turn_plan_en.trim()) {
+        updatedTurnPlan = parsed.updated_turn_plan_en.trim();
         this.memoryStore.setActiveTurnPlan(gameId, updatedTurnPlan, state?.roundHint ?? 1);
       }
       if (parsed.in_game_callout_zh && parsed.in_game_callout_zh.trim()) {

@@ -662,13 +662,10 @@ export function serializeGameState(
     lines.push(`## Recent Log\n${recentLog.map((l) => `- ${l}`).join('\n')}`);
   }
 
-  // Lightweight EN -> ZH card name glossary so System 2 uses accurate Chinese UI names in replies
+  // EN -> ZH card names are only for the human-facing chat path; decision prompts stay English-only.
   const glossaryLines = [...glossaryMap.entries()]
     .slice(0, 60)
     .map(([en, zh]) => `${en} = ${zh}`);
-  if (glossaryLines.length > 0) {
-    lines.push(`## Card Name Glossary (use Chinese UI names when replying to player)\n${glossaryLines.join(' | ')}`);
-  }
 
   const detectedKeywords = selectRelevantKeywords(corpusParts.join('\n'));
   const highlights = aiInv ? tacticalHighlights(game, aiInv, db) : [];

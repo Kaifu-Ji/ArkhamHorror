@@ -104,8 +104,9 @@ export class TacticalMemoryStore {
 
   setDeckPlaybook(gameId: string, playbook: string, scenarioGoal?: string): TacticalMemory {
     const mem = this.getOrCreate(gameId);
+    if (!isEnglishOnly(playbook)) return mem;
     mem.deckPlaybook = playbook.trim();
-    if (scenarioGoal && scenarioGoal.trim()) {
+    if (scenarioGoal && scenarioGoal.trim() && isEnglishOnly(scenarioGoal)) {
       mem.scenarioGoal = scenarioGoal.trim();
     }
 
@@ -122,6 +123,7 @@ export class TacticalMemoryStore {
 
   setActiveTurnPlan(gameId: string, plan: string, round: number, boardKey?: string): TacticalMemory {
     const mem = this.getOrCreate(gameId);
+    if (!isEnglishOnly(plan)) return mem;
     mem.activeTurnPlan = plan.trim();
     mem.activeTurnPlanRound = round;
     mem.activeTurnPlanBoardKey = boardKey;
@@ -265,12 +267,12 @@ export class TacticalMemoryStore {
     const activeAgreements = mem.agreements.filter((a) => a.active);
     const parts: string[] = [];
 
-    if (mem.scenarioGoal) parts.push(`剧本目标：${mem.scenarioGoal}`);
+    if (mem.scenarioGoal) parts.push(`Scenario goal: ${mem.scenarioGoal}`);
     if (mem.deckPlaybook) {
       parts.push(
         compact
-          ? `双人配合定位：${mem.deckPlaybook.slice(0, 180)}`
-          : `【开局双人配合纲要】\n${mem.deckPlaybook}`,
+          ? `Team roles: ${mem.deckPlaybook.slice(0, 240)}`
+          : `## Opening team playbook\n${mem.deckPlaybook}`,
       );
     }
     if (mem.pilotingGuideEn) {
@@ -280,29 +282,34 @@ export class TacticalMemoryStore {
     }
     if (mem.activeTurnPlan && (round === undefined || mem.activeTurnPlanRound === round) &&
         (!mem.activeTurnPlanBoardKey || boardKey === mem.activeTurnPlanBoardKey)) {
-      parts.push(`【暂定行动计划；仅在当前盘面仍允许时执行】${mem.activeTurnPlan}`);
+      parts.push(`## Provisional turn plan (follow only while the current board still allows it)\n${mem.activeTurnPlan}`);
     }
     if (activeAgreements.length > 0) {
       parts.push(
-        `【与人类队友的战术约定（高优先级遵守）】\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
+        `## Agreements with the human teammate (high priority)\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
       );
     }
     const availableChat = partnerCanAct ? mem.chatHistory : mem.chatHistory.filter((message) => !message.fromAiPartner);
     if (!compact && availableChat.length > 0) {
       const recentChat = availableChat
         .slice(-6)
-        .map((m) => `${m.role === 'user' ? '队友' : m.role === 'assistant' ? '我(AI)' : '系统'}：${m.content}`)
+        .map((m) => `${m.role === 'user' ? (m.fromAiPartner ? 'AI partner' : 'Human teammate') : m.role === 'assistant' ? 'Me (AI)' : 'System'}: ${m.content}`)
         .join('\n');
-      parts.push(`【近期对话】\n${recentChat}`);
+      parts.push(`## Recent chat (human lines may be Chinese; reason in English)\n${recentChat}`);
     }
     if (compact) {
       const partnerUpdates = availableChat.filter((message) => message.fromAiPartner).slice(-2);
       if (partnerUpdates.length) {
-        parts.push(`【AI 队友动态】\n${partnerUpdates.map((message) => message.content.slice(0, 180)).join('\n')}`);
+        parts.push(`## AI partner updates\n${partnerUpdates.map((message) => message.content.slice(0, 180)).join('\n')}`);
       }
     }
 
     return parts.join('\n');
   }
+}
+
+/** Decision-chain memory (goal, playbook, plans) is English-only; CJK text belongs to human chat. */
+export function isEnglishOnly(text: string) {
+  return !/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/.test(text);
 }
 import { replaceFile } from '../data/replaceFile.js';

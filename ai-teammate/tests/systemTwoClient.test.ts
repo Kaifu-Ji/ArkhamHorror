@@ -247,3 +247,24 @@ test('the caller deadline interrupts backoff without another request', async (t)
   await flush();
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+test('Azure gpt-6 Terra gets >=4096 completion tokens and retries a length-truncated empty JSON reply once', async (t) => {
+  const budgets: number[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    budgets.push(body.max_completion_tokens);
+    return budgets.length === 1
+      ? Response.json({ choices: [{ finish_reason: 'length', message: { content: '' } }], usage: { prompt_tokens: 50, completion_tokens: 4096 } })
+      : Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{"choice_index":3,"reason_en":"ok"}' } }], usage: { prompt_tokens: 50, completion_tokens: 900 } });
+  });
+  const config = loadConfig().system2;
+  const client = createSystem2Client({
+    ...config, provider: 'azure-foundry', maxTokens: 1600, reasoningEffort: 'medium', timeoutMs: 10_000,
+    azureFoundry: { ...config.azureFoundry, endpoint: 'https://foundry.example', deployment: 'arkham-gpt-6-1-terra', authMode: 'api-key', apiKey: 'mock-key' },
+  });
+  const res = await client.complete(messages, { jsonMode: true, maxTokens: 500 });
+  assert.deepEqual(budgets, [4096, 8192]);
+  assert.equal(res.text, '{"choice_index":3,"reason_en":"ok"}');
+  assert.equal(res.completionAttempts, 2);
+  assert.deepEqual(res.usage, { inputTokens: 100, outputTokens: 4996, cachedInputTokens: undefined });
+});

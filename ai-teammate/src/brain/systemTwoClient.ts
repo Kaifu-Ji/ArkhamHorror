@@ -192,8 +192,11 @@ class AzureFoundrySystem2Client implements System2Client {
     }
 
     const deployment = this.cfg.azureFoundry.deployment;
-    const maxTok = opts?.maxTokens ?? this.cfg.maxTokens;
     const reasoningModel = isReasoningOpenAiModel(deployment);
+    // Reasoning models spend hidden tokens before the JSON; small caps return finish_reason=length with empty text.
+    const maxTok = reasoningModel
+      ? Math.max(AZURE_REASONING_MIN_TOKENS, opts?.maxTokens ?? 0, this.cfg.maxTokens)
+      : opts?.maxTokens ?? this.cfg.maxTokens;
 
     const body: Record<string, unknown> = {
       model: deployment,
@@ -215,7 +218,8 @@ class AzureFoundrySystem2Client implements System2Client {
     }
 
     const headers = await this.getAuthHeaders();
-    return callOpenAiStyleEndpoint({
+    const started = performance.now();
+    const request = {
       url: this.buildUrl(),
       headers,
       body,
@@ -225,9 +229,23 @@ class AzureFoundrySystem2Client implements System2Client {
       fallbackModel: deployment,
       onThrottle: this.onThrottle,
       meter: this.meter,
-    });
+    };
+    const first = await callOpenAiStyleEndpoint(request);
+    if (first.finishReason !== 'length' || (first.text.trim() && !opts?.jsonMode)) return first;
+    // One retry with a doubled budget, mirroring the DeepSeek recovery path.
+    const retryBody = { ...body, [reasoningModel ? 'max_completion_tokens' : 'max_tokens']: maxTok * 2 };
+    const retry = await callOpenAiStyleEndpoint({ ...request, body: retryBody });
+    const usage = first.usage && retry.usage ? {
+      inputTokens: first.usage.inputTokens + retry.usage.inputTokens,
+      outputTokens: first.usage.outputTokens + retry.usage.outputTokens,
+      cachedInputTokens: first.usage.cachedInputTokens === undefined || retry.usage.cachedInputTokens === undefined
+        ? undefined : first.usage.cachedInputTokens + retry.usage.cachedInputTokens,
+    } : retry.usage ?? first.usage;
+    return { ...retry, usage, completionAttempts: 2, latencyMs: Math.round(performance.now() - started) };
   }
 }
+
+export const AZURE_REASONING_MIN_TOKENS = 4096;
 
 class OpenAiCompatibleSystem2Client implements System2Client {
   constructor(

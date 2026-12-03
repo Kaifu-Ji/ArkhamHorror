@@ -1,0 +1,104 @@
+# Isolated in-memory benchmark stack for headless AI batch runs.
+# Never shares anything with the daily arkham-local-ai stack (3080 / 5434 / arkham_local_ai_pgdata).
+#
+#   docker compose -f docker-compose.bench-mem.yml up -d                    # one backend on 127.0.0.1:3081
+#   docker compose -f docker-compose.bench-mem.yml --profile dual up -d     # plus a second backend on 127.0.0.1:3082
+#   docker compose -f docker-compose.bench-mem.yml --profile dual down      # stop and free all memory (no volumes)
+#
+# Postgres lives on tmpfs with durability disabled: data vanishes on stop, which is the point.
+# BENCH_WEB_IMAGE defaults to the same image as the daily 3080 server so benchmark rules match real play;
+# set BENCH_WEB_IMAGE=arkham-horror:local to benchmark the locally built backend instead.
+
+name: arkham-bench-mem
+
+x-db: &db
+  image: postgres:14.6-alpine
+  restart: "no"
+  environment:
+    POSTGRES_USER: arkham_pg_user
+    POSTGRES_PASSWORD: arkham_bench_mem_pass
+    POSTGRES_DB: arkham-horror-backend
+  command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "shared_buffers=128MB"]
+  tmpfs:
+    - /var/lib/postgresql/data:size=1536m
+  mem_limit: 2g
+  volumes:
+    - ./setup.sql:/docker-entrypoint-initdb.d/create_tables.sql:ro
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U arkham_pg_user -d arkham-horror-backend"]
+    interval: 3s
+    timeout: 3s
+    retries: 30
+
+x-migrate: &migrate
+  image: postgres:14.6-alpine
+  restart: "no"
+  environment: &migrate-env
+    PGUSER: arkham_pg_user
+    PGDATABASE: arkham-horror-backend
+    POSTGRES_PASSWORD: arkham_bench_mem_pass
+  entrypoint: ["sh", "/migrate.sh"]
+  volumes:
+    - ./migrations:/migrations:ro
+    - ./migrate.sh:/migrate.sh:ro
+
+x-web: &web
+  image: ${BENCH_WEB_IMAGE:-halogenandtoast/arkham-horror:latest}
+  restart: "no"
+  environment: &web-env
+    PGUSER: arkham_pg_user
+    PGDATABASE: arkham-horror-backend
+    POSTGRES_PASSWORD: arkham_bench_mem_pass
+    ASSET_HOST: https://assets.arkhamhorror.app
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 10s
+
+services:
+  db:
+    <<: *db
+  migrate:
+    <<: *migrate
+    environment:
+      <<: *migrate-env
+      PGHOST: db
+    depends_on:
+      db:
+        condition: service_healthy
+  web:
+    <<: *web
+    environment:
+      <<: *web-env
+      PGHOST: db
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${BENCH_WEB_PORT:-3081}:3000"
+
+  db2:
+    <<: *db
+    profiles: ["dual"]
+  migrate2:
+    <<: *migrate
+    profiles: ["dual"]
+    environment:
+      <<: *migrate-env
+      PGHOST: db2
+    depends_on:
+      db2:
+        condition: service_healthy
+  web2:
+    <<: *web
+    profiles: ["dual"]
+    environment:
+      <<: *web-env
+      PGHOST: db2
+    depends_on:
+      migrate2:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${BENCH_WEB_PORT_2:-3082}:3000"

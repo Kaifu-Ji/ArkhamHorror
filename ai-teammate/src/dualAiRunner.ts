@@ -18,6 +18,9 @@ import { DecisionLogger } from './memory/decisionLogger.js';
 import { TacticalMemoryStore } from './memory/tacticalMemory.js';
 import { TurnNarrator, isMeaningfulAction } from './memory/turnNarrator.js';
 import { formatQuestion } from './translator/choiceFormatter.js';
+import { tokenCount } from './translator/tokens.js';
+import { decideHeuristic } from './brain/heuristic/heuristicEngine.js';
+import { SharedBlackboard } from './brain/heuristic/blackboard.js';
 import { serializeGameState } from './translator/stateSerializer.js';
 import type { TokenUsage } from './types/ai.js';
 import type { ArkhamDBDecklist, RawGame, RawQuestion } from './types/arkham.js';
@@ -423,6 +426,7 @@ async function main() {
   });
   const partner = (n: number) => seats[n === 1 ? 1 : 0];
   const guard = questionGuard(5, cp.visits);
+  const blackboard = new SharedBlackboard();
   const compute: object[] = events.filter((event) => event.type === 'compute');
   let prevCpu = process.cpuUsage();
   let prevSample = performance.now();
@@ -540,16 +544,26 @@ async function main() {
       }
       const ownMemory = `${gameId}-${scenario}`;
       const sync = (n: number, text: string) => {
-        const message = `${seats[n - 1].preset.investigatorNameZh}：${text.slice(0, 360)}`;
+        const message = `${seats[n - 1].preset.investigatorNameEn}: ${text.slice(0, 360)}`;
         partner(n).memory.appendChat(ownMemory, 'user', message, { fromAiPartner: true });
         log('sync', { scenario, step: game.scenarioSteps, seat: n, message });
+      };
+      // Partner updates feed the other seat's decision prompts, so they are English board facts only.
+      const statusEn = (n: number) => {
+        const inv = Object.values(game.investigators).find((i) => i.playerId === seats[n - 1].playerId);
+        if (!inv) return 'status unknown';
+        const loc = inv.location ?? (typeof inv.placement?.contents === 'string' ? inv.placement.contents : undefined);
+        const damage = tokenCount(inv.tokens, 'Damage'), horror = tokenCount(inv.tokens, 'Horror');
+        return `round ${game.roundCount ?? rounds} at ${loc ? db.getCardNameEn(game.locations[loc]?.cardCode) : 'unknown'}; ` +
+          `health ${inv.health - damage}/${inv.health}, sanity ${inv.sanity - horror}/${inv.sanity}, clues ${tokenCount(inv.tokens, 'Clue')}, ` +
+          `resources ${tokenCount(inv.tokens, 'Resource')}, engaged enemies ${inv.engagedEnemies?.length ?? 0}`;
       };
       for (const seat of seats) {
         const summary = seat.narrator.observeGame({ ...game, id: ownMemory }, seat.playerId, db);
         if (summary) {
           seat.memory.appendTurnSummary(ownMemory, summary);
           partner(seat.n).memory.appendTurnSummary(ownMemory, summary);
-          sync(seat.n, summary.summaryZh);
+          sync(seat.n, statusEn(seat.n));
         }
       }
       if (game.gameState.tag === 'IsOver') { status = 'completed'; cp.ended = true; break; }
@@ -607,7 +621,10 @@ async function main() {
         const selected = question.kind === 'deck' ? {
           tier: 'L0' as const, answerPayload: question.buildAnswer(seat.deck),
           selectedLabelZh: seat.preset.investigatorNameZh, reasoningZh: seat.preset.summaryZh, escalationReason: null,
-        } : await seat.router.decide(ownMemory, game.scenarioSteps, state, question, true);
+        } : await seat.router.decide(ownMemory, game.scenarioSteps, state, question, true, { engine: (q) => {
+          const d = decideHeuristic({ game, playerId: seat.playerId, question: q, db, blackboard });
+          return d ? { answerIndex: d.answerPayload.tag === 'Answer' ? d.answerPayload.contents.choice : null, notesEn: '' } : null;
+        } });
         let addsUpgradeStep = false;
         if (questionTag === 'ContinueCampaign' && selected.answerPayload.tag === 'CampaignStepAnswer') {
           const next = selected.answerPayload.contents;
@@ -629,7 +646,6 @@ async function main() {
         recordIntent(event, addsUpgradeStep);
         await seat.api.submitAnswerHttp(gameId, selected.answerPayload);
         if (addsUpgradeStep) upgradesRequested.add(scenario);
-        if ('chatCalloutZh' in selected && selected.chatCalloutZh) sync(seat.n, selected.chatCalloutZh);
         if (isMeaningfulAction({ rawTag: question.rawTag, category: question.category, labelZh: selected.selectedLabelZh })) {
           seat.narrator.recordMeaningfulAction({ ...game, id: ownMemory }, seat.playerId, db, selected.selectedLabelZh, selected.tier);
         }

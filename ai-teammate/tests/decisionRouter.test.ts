@@ -187,12 +187,12 @@ test('empty or invalid L2 replies avoid the first hazardous action and follow a 
     const withoutL1 = new DecisionRouter(cfg, { isEnabled: false, deploymentName: '' }, s2, memory, logger);
     const a = await withoutL1.decide('g1', 1, mockState(), q, true);
     assert.equal(a.selectedLabelZh, '闪避');
-    assert.match(a.reasoningZh, /响应解析回退/);
-    text = '{"choice_index":100,"reasoning_zh":"not a legal choice"}';
+    assert.match(a.reasonEn ?? '', /engine fallback/);
+    text = '{"choice_index":100,"reason_en":"not a legal choice"}';
     const withL1 = new DecisionRouter(cfg, l1, s2, memory, logger);
     const b = await withL1.decide('g1', 2, mockState(), q, true);
     assert.equal(b.selectedLabelZh, '攻击');
-    assert.match(b.reasoningZh, /响应解析回退/);
+    assert.match(b.reasonEn ?? '', /engine fallback/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -301,7 +301,7 @@ test('edited preset guidance reaches opening and mulligan user prompts and persi
       complete: async (messages) => {
         completions.push(messages.map((message) => message.content));
         return {
-          text: completions.length === 1 ? '{"deck_playbook_zh":"找武器"}' : '{"choice_index":1}',
+          text: completions.length === 1 ? '{"deck_playbook_en":"Find a weapon"}' : '{"choice_index":1}',
           usage: null, model: 'mock-s2', latencyMs: 1,
         };
       },
@@ -316,7 +316,7 @@ test('edited preset guidance reaches opening and mulligan user prompts and persi
       assert.ok(!system.includes(guide));
     }
     const reloaded = new TacticalMemoryStore(dir);
-    assert.equal(reloaded.getOrCreate('guide-game').deckPlaybook, '找武器');
+    assert.equal(reloaded.getOrCreate('guide-game').deckPlaybook, 'Find a weapon');
     assert.ok(reloaded.formatForPrompt('guide-game', true).includes('Scene first.'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -467,8 +467,8 @@ test('DecisionRouter Chinese tactical chat updates persistent TacticalMemory wit
       complete: async (): Promise<System2Response> => ({
         text: JSON.stringify({
           reply_zh: '没问题！这轮我先帮你闪避食尸鬼随从，你放心去拿书房的线索。',
-          agreement_zh: '本轮由AI负责闪避食尸鬼随从，人类队友专心拿书房线索',
-          updated_turn_plan_zh: '1. 闪避食尸鬼随从 2. 留步保护队友',
+          agreement_en: 'AI evades the Ghoul Minion this round; human teammate takes the Study clues',
+          updated_turn_plan_en: '1. Evade Ghoul Minion 2. Stay to protect teammate',
           in_game_callout_zh: '收到，我来拖住食尸鬼随从，你拿书房线索！',
         }),
         latencyMs: 800,
@@ -481,11 +481,11 @@ test('DecisionRouter Chinese tactical chat updates persistent TacticalMemory wit
     const router = new DecisionRouter(cfg, mockS1, mockS2, mem, logger);
     const chatRes = await router.handleUserChat('g-chat', '别管这只怪，帮我闪避，我去拿书房线索', mockState());
     assert.match(chatRes.replyZh, /书房/);
-    assert.equal(chatRes.agreementAdded, '本轮由AI负责闪避食尸鬼随从，人类队友专心拿书房线索');
+    assert.equal(chatRes.agreementAdded, 'AI evades the Ghoul Minion this round; human teammate takes the Study clues');
 
     const promptMem = mem.formatForPrompt('g-chat', false);
-    assert.match(promptMem, /本轮由AI负责闪避食尸鬼随从/);
-    assert.match(promptMem, /1\. 闪避食尸鬼随从/);
+    assert.match(promptMem, /AI evades the Ghoul Minion/);
+    assert.match(promptMem, /1\. Evade Ghoul Minion/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

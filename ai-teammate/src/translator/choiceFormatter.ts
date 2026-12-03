@@ -59,6 +59,8 @@ export interface FormattedOption {
   highConsequence?: boolean;
   earlyResign?: boolean;
   noBenefitCommit?: boolean;
+  /** Raw engine message behind this option (non-enumerable; not serialized into prompts). */
+  raw?: RawMessage;
 }
 
 export interface FormattedChoiceQuestion {
@@ -310,7 +312,7 @@ export function validateAmountsSelection(
   return out;
 }
 
-function findCardCodeById(game: RawGame, id: string): string | null {
+export function findCardCodeById(game: RawGame, id: string): string | null {
   if (game.cards?.[id]) {
     const cc = unwrapCardContents(game.cards[id]);
     if (!cc.facedown) return cc.cardCode;
@@ -386,7 +388,7 @@ function extractFlavorText(flavor: unknown, db: CardDb, lang: 'en' | 'zh'): stri
   return parts.filter(Boolean).join(' ').slice(0, 320);
 }
 
-function extractAbilityActions(actions: unknown, lang: 'en' | 'zh'): string[] {
+export function extractAbilityActions(actions: unknown, lang: 'en' | 'zh'): string[] {
   if (!actions) return [];
   if (typeof actions === 'string') return [lang === 'zh' ? (ACTION_ZH[actions] ?? actions) : actions];
   if (Array.isArray(actions)) return actions.flatMap((a) => extractAbilityActions(a, lang));
@@ -453,7 +455,7 @@ function describeCost(cost: unknown, lang: 'en' | 'zh', board?: { game: RawGame;
   }
 }
 
-function collectMessageTags(value: unknown, tags: string[]) {
+export function collectMessageTags(value: unknown, tags: string[]) {
   if (Array.isArray(value)) {
     for (const item of value) collectMessageTags(item, tags);
   } else if (value && typeof value === 'object' && 'tag' in value && typeof value.tag === 'string') {
@@ -784,7 +786,7 @@ function provokingAction(msg: RawMessage, investigatorId: string, designator?: s
   return undefined;
 }
 
-function explicitActionCost(cost: unknown): number | undefined {
+export function explicitActionCost(cost: unknown): number | undefined {
   if (!cost || typeof cost !== 'object' || !('tag' in cost)) return undefined;
   if (cost.tag === 'Free') return 0;
   if (!('contents' in cost)) return undefined;
@@ -1411,6 +1413,7 @@ export function formatQuestion(
   const inv = Object.values(game.investigators).find((i) => i.playerId === aiPlayerId);
   const formatChoice = (msg: RawMessage, index: number) => {
     const option = formatMessageOption(msg, index, game, db);
+    if (option) Object.defineProperty(option, 'raw', { value: msg, enumerable: false, configurable: true });
     if (option && inv && game.phase === 'InvestigationPhase' && !game.skillTest && !game.inSetup) {
       annotateTactics(option, msg, game, inv, db);
     }
