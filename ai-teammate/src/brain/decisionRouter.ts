@@ -19,6 +19,7 @@ import { isMeaningfulAction } from '../memory/turnNarrator.js';
 import { formatCoachHints } from './coachRules.js';
 import { evaluateL0Rule } from './l0Rules.js';
 import { applyHumanProhibitions, formatDirectiveBlock, rigidDirective } from './directives.js';
+import { HUMAN_PARTNER_BOUNDARY_EN, type PartnerKind } from './sharedTriggers.js';
 import { SystemOneClient, type SystemOneResult } from './systemOneClient.js';
 import { extractJsonObject, type System2Client } from './systemTwoClient.js';
 
@@ -57,6 +58,8 @@ export interface DecisionRouterHooks {
   onActivityChange?: (activity: 'thinking_l1' | 'planning_l2') => void;
   /** Heuristic engine advisor; when present it replaces the risk-sorted fallback on any L1/L2 failure. */
   engine?: (question: FormattedQuestion) => EngineAdvice | null;
+  /** Who the AI is seated with; 'human' adds the shared-trigger boundary to prompts. Defaults to 'ai'. */
+  partnerKind?: PartnerKind;
 }
 
 export class DecisionRouter {
@@ -154,6 +157,7 @@ export class DecisionRouter {
       throw new Error(`DecisionRouter.decide cannot route ${question.kind} questions`);
     }
     this.engine = hooks?.engine;
+    this.partnerKind = hooks?.partnerKind ?? 'ai';
     const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
     this.roundMemory.observeBoard(gameId, version);
     if (question.kind === 'choice' && question.category === 'skill_commit') {
@@ -216,7 +220,8 @@ export class DecisionRouter {
       try {
         s1 = await this.system1.evaluateChoice({
           compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question),
-            formatDirectiveBlock(this.memoryStore.humanDirectives(gameId))].filter(Boolean).join('\n'),
+            formatDirectiveBlock(this.memoryStore.humanDirectives(gameId)),
+            this.partnerKind === 'human' ? HUMAN_PARTNER_BOUNDARY_EN : ''].filter(Boolean).join('\n'),
           tacticalMemoryCompact: memCompact,
           promptEn: question.promptEn,
           options: question.options,
@@ -311,6 +316,7 @@ export class DecisionRouter {
   }
 
   private engine?: (question: FormattedQuestion) => EngineAdvice | null;
+  private partnerKind: PartnerKind = 'ai';
 
   /**
    * Hybrid escalation: the deterministic engine already ranked the options; L2 sees that ranking as
@@ -323,8 +329,10 @@ export class DecisionRouter {
     question: FormattedChoiceQuestion,
     reason: string,
     engine: (question: FormattedQuestion) => EngineAdvice | null,
+    partnerKind: PartnerKind = 'ai',
   ): Promise<BrainDecisionOutcome> {
     this.engine = engine;
+    this.partnerKind = partnerKind;
     question = this.enforceHumanOrders(gameId, question);
     const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
     this.roundMemory.observeBoard(gameId, version);
@@ -405,6 +413,8 @@ export class DecisionRouter {
 - Reason in English about Arkham Horror LCG rules, chaos bag math, Attacks of Opportunity, action economy, and partner agreements.
 - Output STRICT valid JSON only:
 {"choice_index": <exact integer index in brackets from Legal Options>, "reason_en": "<one short English sentence>"}`,
+      this.partnerKind === 'human' ? `## Table
+${HUMAN_PARTNER_BOUNDARY_EN}` : '',
       macro ? `Include a "round_claims" JSON object with "situationBrief" (one sentence), "priorities" (3 short strings: P1 the result and cost, P2 who acts and how the other can actually help, P3 failure contingency), and "resignPolicy" ("DO_NOT_RESIGN" by default, "RESIGN_IF_LETHAL" for unavoidable defeat, "SAFE_RESIGN_OK" only for a verified terminal deadline and no better result). These are proposed plans, not changes to the board. Choose the current legal answer (turn order or a first action) in the SAME reply. Never include private hand/deck information in the shared claims.` : '',
     ]
       .filter(Boolean)
@@ -604,6 +614,7 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
 - Reply to the human in natural, concise Chinese, referring to cards by the Chinese UI names in the Card Name Glossary.
 - Everything stored for later decisions stays in English: if the human gives a tactical directive, coordination plan, or division of labor, extract it as one concise English agreement.
 - Keep the human's command force verbatim: write orders as "MUST ..." and prohibitions as "DO NOT ...". Never soften them with "should", "try to", "if feasible", "if the situation permits" or similar hedges.
+- If the human explicitly asks you to advance the act / spend clues on the scenario, the agreement must say so explicitly (e.g. "Rex MUST spend clues to advance the act").
 - If the new message changes direction, list the numbers of the existing agreements it replaces or contradicts in "supersedes" (see the numbered active agreements in Existing Tactical Memory).
 - Return STRICT JSON only:
 {

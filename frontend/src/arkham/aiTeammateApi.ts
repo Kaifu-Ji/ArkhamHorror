@@ -6,6 +6,7 @@ export type AiSessionActivity =
   | 'thinking_l1'
   | 'planning_l2'
   | 'awaiting_confirm'
+  | 'awaiting_human'
   | 'paused_unsupported'
   | 'error'
 

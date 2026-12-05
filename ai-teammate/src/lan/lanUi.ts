@@ -96,7 +96,7 @@ export const LAN_SCRIPT = String.raw`
 const $ = (id) => document.getElementById(id);
 let status, data = [], stream, lastChat = '', seatKey = '', picked;
 const labels = {offline:'尚未入房', joining:'正在加入…', lobby:'房间已连接', playing:'牌局进行中', reconnecting:'正在重连…'};
-const activities = {idle:'等待下一条消息或牌局提示', thinking_l1:'L1 正在判断', planning_l2:'L2 正在制定策略', awaiting_confirm:'建议已就绪', paused_unsupported:'此提示需手动处理', error:'请查看错误信息'};
+const activities = {idle:'等待下一条消息或牌局提示', thinking_l1:'L1 正在判断', planning_l2:'L2 正在制定策略', awaiting_confirm:'建议已就绪，等你确认', awaiting_human:'等待你操作剧情/推进/先手', paused_unsupported:'此提示需手动处理', error:'请查看错误信息'};
 const problem = (message) => { $('error').textContent = message || ''; };
 async function request(path, body) {
   const res = await fetch('/lan/' + path, body === undefined ? {} : {

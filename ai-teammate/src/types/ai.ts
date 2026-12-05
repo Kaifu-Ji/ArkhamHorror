@@ -10,6 +10,8 @@ export type SessionActivity =
   | 'thinking_l1'
   | 'planning_l2'
   | 'awaiting_confirm'
+  /** A shared prompt (story, turn order, act advance, campaign step) is left for the human to trigger. */
+  | 'awaiting_human'
   | 'paused_unsupported'
   | 'error';
 

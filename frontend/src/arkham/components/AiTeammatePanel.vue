@@ -73,6 +73,8 @@ const activityBadge = computed(() => {
       return { text: 'L2 深度规划中…', cls: 'badge--l2' }
     case 'awaiting_confirm':
       return { text: '等待你确认建议', cls: 'badge--suggest' }
+    case 'awaiting_human':
+      return { text: '等待你操作剧情/推进/先手', cls: 'badge--suggest' }
     case 'paused_unsupported':
       return { text: '已暂停（需手动处理）', cls: 'badge--warn' }
     case 'error':

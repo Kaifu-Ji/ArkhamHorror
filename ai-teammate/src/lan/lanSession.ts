@@ -11,7 +11,7 @@ import { formatQuestion, type FormattedQuestion } from '../translator/choiceForm
 import { serializeGameState, type SerializedGameState } from '../translator/stateSerializer.js';
 import type { AnswerPayload, ArkhamDBDecklist } from '../types/arkham.js';
 import type { PlayMode } from '../types/ai.js';
-import { blackboardFor, decideLive } from '../brain/liveDecision.js';
+import { blackboardFor, decideLive, type LiveOutcome } from '../brain/liveDecision.js';
 import { RoundTracker } from '../translator/roundTracker.js';
 import type { SharedBlackboard } from '../brain/heuristic/blackboard.js';
 import { object, type LanRoomInfo } from './lanDiscovery.js';
@@ -449,7 +449,7 @@ export class LanSession extends EventEmitter {
         return;
       }
       if (formatted.kind === 'deck' && table.hostChoosesDeck) return;
-      const outcome: BrainDecisionOutcome = formatted.kind === 'deck'
+      const live: LiveOutcome = formatted.kind === 'deck'
         ? {
           tier: 'L0', answerPayload: formatted.buildAnswer(
             (this.preset ?? recommendPartnerDeck(formatted.usedInvestigators, { cardDb: this.db })).decklist,
@@ -461,6 +461,7 @@ export class LanSession extends EventEmitter {
         : await decideLive({
           mode: this.config.decisionMode ?? 'full', router: this.brain, memoryId: this.memoryId, game: table.game, playerId: table.player,
           db: this.db, state, question: formatted, autoSubmitted: this.mode === 'auto', blackboard: blackboardFor(this.blackboards, table.game.id),
+          partnerKind: 'human',
           hooks: {
             onActivityChange: (activity) => {
               if (epoch !== this.decisionEpoch) return;
@@ -470,10 +471,18 @@ export class LanSession extends EventEmitter {
           },
         });
       if (epoch !== this.decisionEpoch || key !== this.key) return;
+      // Shared prompts the human also sees are theirs to trigger; never answer them for the table.
+      if (live.hold === 'wait') {
+        this.activity = 'awaiting_human';
+        this.publish();
+        return;
+      }
+      const outcome: BrainDecisionOutcome = live;
       this.telemetry = { tier: outcome.tier, latencyMs: outcome.latencyMs, usage: outcome.usage, model: outcome.model };
       this.memory.recordDecisionReasoning(this.memoryId, outcome.reasoningZh, outcome.tier);
       const suggestion = { id: randomUUID(), key, formatted, outcome };
-      if (this.mode === 'suggest') {
+      // Shared decisions only the AI was asked (campaign step, turn order, story branch) always need the human's OK.
+      if (this.mode === 'suggest' || live.hold === 'confirm') {
         this.suggestion = suggestion;
         this.activity = 'awaiting_confirm';
         this.publish();
@@ -494,7 +503,7 @@ export class LanSession extends EventEmitter {
   }
 
   async confirmSuggestion(id: string): Promise<void> {
-    if (this.suggestion?.id !== id || this.mode !== 'suggest') throw new Error('建议已失效，请等待最新建议');
+    if (this.suggestion?.id !== id || this.mode === 'paused') throw new Error('建议已失效，请等待最新建议');
     await this.submit(this.suggestion, false);
   }
 

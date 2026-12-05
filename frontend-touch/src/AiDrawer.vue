@@ -25,7 +25,7 @@ const modes: { id: AiPlayMode; label: string }[] = [
 ]
 const activity: Record<AiSessionActivity, string> = {
   idle: '等待牌局', connecting: '正在连接', thinking_l1: '正在判断行动', planning_l2: '正在规划战术',
-  awaiting_confirm: '等待你确认', paused_unsupported: '需要手动处理', error: '操作遇到问题',
+  awaiting_confirm: '等待你确认', awaiting_human: '等你操作剧情/推进', paused_unsupported: '需要手动处理', error: '操作遇到问题',
 }
 const prompts = ['这回合优先做什么？', '现在最大的风险是什么？', '请优先和我一起收集线索。']
 let alive = true

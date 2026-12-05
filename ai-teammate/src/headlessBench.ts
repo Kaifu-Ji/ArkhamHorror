@@ -17,6 +17,8 @@ import { hasCampaignUpgrade, planCampaignUpgrade, questionGuard } from './dualAi
 import type { AnswerPayload, ArkhamDBDecklist, RawGame, RawQuestion } from './types/arkham.js';
 
 export type BenchMode = 'heuristic' | 'hybrid';
+/** Both bench seats are AI: shared triggers (acts, story, turn order, campaign) are answered automatically. */
+export const BENCH_PARTNER_KIND = 'ai' as const;
 
 export interface BenchSeat {
   n: number;

@@ -60,6 +60,8 @@ export interface FormattedOption {
   highConsequence?: boolean;
   earlyResign?: boolean;
   noBenefitCommit?: boolean;
+  /** Scenario-advancing option (act objective / act ability / AdvanceAct); shared trigger owned by a human partner. */
+  isActObjective?: boolean;
   /** Raw engine message behind this option (non-enumerable; not serialized into prompts). */
   raw?: RawMessage;
 }
@@ -799,6 +801,24 @@ export function explicitActionCost(cost: unknown): number | undefined {
   return undefined;
 }
 
+/** Act objectives and act abilities (not location/enemy abilities, investigations, moves or resigns). */
+export function isActObjectiveMessage(msg: RawMessage, game: RawGame): boolean {
+  const typeTag = msg.ability?.type?.tag ?? '';
+  if (/Forced/.test(typeTag)) return false;
+  const source = msg.ability?.source;
+  if (msg.tag === 'AbilityLabel') {
+    if (source?.tag === 'ActSource') return true;
+    if (/Objective/.test(typeTag) && source?.tag !== 'LocationSource' && source?.tag !== 'EnemySource') return true;
+    const code = msg.ability?.cardCode;
+    if (code && Object.values(game.acts ?? {}).some((act) => normalizeCardCode(act.id) === normalizeCardCode(code))) return true;
+  }
+  const target = msg.target;
+  if (target?.tag === 'ActTarget') return true;
+  const tags: string[] = [];
+  collectMessageTags(msg.messages, tags);
+  return tags.some((t) => /^AdvanceAct/.test(t));
+}
+
 function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame, inv: RawInvestigator, db: CardDb) {
   const add = (en: string, zh: string) => {
     option.labelEn += ` [${en}]`;
@@ -1416,7 +1436,10 @@ export function formatQuestion(
   const inv = Object.values(game.investigators).find((i) => i.playerId === aiPlayerId);
   const formatChoice = (msg: RawMessage, index: number) => {
     const option = formatMessageOption(msg, index, game, db);
-    if (option) Object.defineProperty(option, 'raw', { value: msg, enumerable: false, configurable: true });
+    if (option) {
+      Object.defineProperty(option, 'raw', { value: msg, enumerable: false, configurable: true });
+      if (isActObjectiveMessage(msg, game)) option.isActObjective = true;
+    }
     if (option && inv && game.phase === 'InvestigationPhase' && !game.skillTest && !game.inSetup) {
       annotateTactics(option, msg, game, inv, db);
     }

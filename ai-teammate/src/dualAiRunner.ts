@@ -621,7 +621,7 @@ async function main() {
         const selected = question.kind === 'deck' ? {
           tier: 'L0' as const, answerPayload: question.buildAnswer(seat.deck),
           selectedLabelZh: seat.preset.investigatorNameZh, reasoningZh: seat.preset.summaryZh, escalationReason: null,
-        } : await seat.router.decide(ownMemory, game.scenarioSteps, state, question, true, { engine: (q) => {
+        } : await seat.router.decide(ownMemory, game.scenarioSteps, state, question, true, { partnerKind: 'ai', engine: (q) => {
           const d = decideHeuristic({ game, playerId: seat.playerId, question: q, db, blackboard });
           return d ? { answerIndex: d.answerPayload.tag === 'Answer' ? d.answerPayload.contents.choice : null, notesEn: '' } : null;
         } });

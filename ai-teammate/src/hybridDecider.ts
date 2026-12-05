@@ -121,7 +121,8 @@ export function createHybridDecider(db: CardDb, dir: string, opts: HybridOptions
       const state = serializeGameState(game, seat.playerId, db, seat.deck, Math.max(1, round));
       const advice = (): EngineAdvice => ({ answerIndex: engineChoice, notesEn: `${engineNotes(d)}\n\n${tacticalBrief(game, me, db)}` });
       const before = ledger.spent;
-      const out = await routerFor(`${gameId}-seat${seat.n}`).escalate(`${gameId}-seat${seat.n}`, game.scenarioSteps, state, question, `smart_${trigger.reason}`, advice);
+      // Both seats are AI in the bench, so shared triggers (acts, story, turn order) stay fully automatic.
+      const out = await routerFor(`${gameId}-seat${seat.n}`).escalate(`${gameId}-seat${seat.n}`, game.scenarioSteps, state, question, `smart_${trigger.reason}`, advice, 'ai');
       g.spent += ledger.spent - before;
       const fellBack = out.model === 'engine-fallback';
       if (fellBack) counts.fallback++;

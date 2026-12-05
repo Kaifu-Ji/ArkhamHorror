@@ -585,9 +585,9 @@ export class AiGameSession {
 
       // 4. Route through L0 -> L1 -> L2 Brain
       const isAuto = this.mode === 'auto';
-      const outcome = await decideLive({
+      const live = await decideLive({
         mode: this.config.decisionMode, router: this.router, memoryId: this.gameId, game, playerId: this.playerId,
-        db: this.db, state, question: formatted, autoSubmitted: isAuto, blackboard: this.blackboard,
+        db: this.db, state, question: formatted, autoSubmitted: isAuto, blackboard: this.blackboard, partnerKind: 'human',
         hooks: {
           onActivityChange: (act) => {
             this.activity = act;
@@ -600,6 +600,13 @@ export class AiGameSession {
       if (this.closed || this.latestGame?.scenarioSteps !== game.scenarioSteps) {
         return;
       }
+      // Shared prompts the human also sees are theirs to trigger; never answer them for the table.
+      if (live.hold === 'wait') {
+        this.activity = 'awaiting_human';
+        this.emitStatus();
+        return;
+      }
+      const outcome = live;
 
       const enterSuggestMode = () => {
         this.pendingFormattedQuestion = formatted;
@@ -625,7 +632,8 @@ export class AiGameSession {
         this.emitStatus();
       };
 
-      if (this.mode === 'suggest') {
+      // Shared decisions only the AI was asked (campaign step, turn order, story branch) always need the human's OK.
+      if (this.mode === 'suggest' || outcome.hold === 'confirm') {
         enterSuggestMode();
         return;
       }
