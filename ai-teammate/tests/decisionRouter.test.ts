@@ -484,7 +484,7 @@ test('DecisionRouter Chinese tactical chat updates persistent TacticalMemory wit
     assert.equal(chatRes.agreementAdded, 'AI evades the Ghoul Minion this round; human teammate takes the Study clues');
 
     const promptMem = mem.formatForPrompt('g-chat', false);
-    assert.match(promptMem, /AI evades the Ghoul Minion/);
+    assert.match(mem.humanDirectives('g-chat').join('\n'), /AI evades the Ghoul Minion/);
     assert.match(promptMem, /1\. Evade Ghoul Minion/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

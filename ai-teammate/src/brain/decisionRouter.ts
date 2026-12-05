@@ -18,6 +18,7 @@ import { DecisionLogger } from '../memory/decisionLogger.js';
 import { isMeaningfulAction } from '../memory/turnNarrator.js';
 import { formatCoachHints } from './coachRules.js';
 import { evaluateL0Rule } from './l0Rules.js';
+import { applyHumanProhibitions, formatDirectiveBlock, rigidDirective } from './directives.js';
 import { SystemOneClient, type SystemOneResult } from './systemOneClient.js';
 import { extractJsonObject, type System2Client } from './systemTwoClient.js';
 
@@ -162,6 +163,7 @@ export class DecisionRouter {
       if (!forward.length) throw new Error('No forward choice in skill commit window');
       question = { ...question, options: forward };
     }
+    if (question.kind === 'choice') question = this.enforceHumanOrders(gameId, question);
     // Tier 0: Deterministic rules (0ms)
     const t0Start = performance.now();
     const l0 = evaluateL0Rule(question);
@@ -213,7 +215,8 @@ export class DecisionRouter {
       const memCompact = [this.roundPriority(gameId, state), this.promptMemory(gameId, state, true)].filter(Boolean).join('\n');
       try {
         s1 = await this.system1.evaluateChoice({
-          compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question)].filter(Boolean).join('\n'),
+          compactStateEn: [state.compactStateForL1, this.choiceCoachAdvice(state, question),
+            formatDirectiveBlock(this.memoryStore.humanDirectives(gameId))].filter(Boolean).join('\n'),
           tacticalMemoryCompact: memCompact,
           promptEn: question.promptEn,
           options: question.options,
@@ -322,11 +325,24 @@ export class DecisionRouter {
     engine: (question: FormattedQuestion) => EngineAdvice | null,
   ): Promise<BrainDecisionOutcome> {
     this.engine = engine;
+    question = this.enforceHumanOrders(gameId, question);
     const version = JSON.stringify([scenarioSteps, state.assessment?.key]);
     this.roundMemory.observeBoard(gameId, version);
     const outcome = await this.decideChoiceWithL2(gameId, state, question, reason, undefined, version, engine(question)?.notesEn);
     this.recordOutcome(gameId, scenarioSteps, state, question, outcome, true);
     return outcome;
+  }
+
+  /** Active human orders (English, rigid) for this game. */
+  humanDirectives(gameId: string) {
+    return this.memoryStore.humanDirectives(gameId);
+  }
+
+  /** Hard constraint: options a live human prohibition forbids are removed before any tier decides. */
+  private enforceHumanOrders(gameId: string, question: FormattedChoiceQuestion) {
+    const { question: allowed, removed } = applyHumanProhibitions(question, this.memoryStore.humanDirectives(gameId));
+    if (removed.length) console.log(`[DecisionRouter] Human order removed ${removed.length} option(s): ${removed.map((o) => o.labelEn.slice(0, 50)).join(' | ')}`);
+    return allowed;
   }
 
   private safestFallback(question: FormattedChoiceQuestion, hint?: SystemOneResult) {
@@ -408,6 +424,7 @@ export class DecisionRouter {
         ? `## System 1 Preliminary Signal (escalated because: ${escalationReason})\nSystem 1 leaned toward index ${s1Hint.chosenAnswerIndex} (confidence ${s1Hint.confidence.toFixed(2)}, risk ${s1Hint.riskScore.toFixed(1)}/4). Re-evaluate independently.`
         : '',
       engineNotesEn ? `## Deterministic Engine Analysis (reference only; escalated because: ${escalationReason})\n${engineNotesEn}` : '',
+      formatDirectiveBlock(this.memoryStore.humanDirectives(gameId)),
       `## Legal Options (choose one exact bracketed integer)\n${optionLines}`,
     ]
       .filter(Boolean)
@@ -586,10 +603,13 @@ export class DecisionRouter {
 You are the human player's cooperative AI teammate in Arkham Horror: The Card Game.
 - Reply to the human in natural, concise Chinese, referring to cards by the Chinese UI names in the Card Name Glossary.
 - Everything stored for later decisions stays in English: if the human gives a tactical directive, coordination plan, or division of labor, extract it as one concise English agreement.
+- Keep the human's command force verbatim: write orders as "MUST ..." and prohibitions as "DO NOT ...". Never soften them with "should", "try to", "if feasible", "if the situation permits" or similar hedges.
+- If the new message changes direction, list the numbers of the existing agreements it replaces or contradicts in "supersedes" (see the numbered active agreements in Existing Tactical Memory).
 - Return STRICT JSON only:
 {
   "reply_zh": "<natural, concise Chinese tactical reply (2-4 sentences) addressing their message with concrete board facts>",
-  "agreement_en": "<1 concise English rule/agreement to remember if the user gave a directive or agreed plan; otherwise null>",
+  "agreement_en": "<1 concise rigid English order using MUST / DO NOT if the user gave a directive or agreed plan; otherwise null>",
+  "supersedes": [<numbers of existing agreements this replaces or contradicts; [] if none>],
   "updated_turn_plan_en": "<if your upcoming turn plan should change based on this discussion, a concise English plan; otherwise null>",
   "in_game_callout_zh": "<optional short <=50 char Chinese summary to mirror into the Arkham game log; otherwise null>"
 }`,
@@ -624,12 +644,16 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
       const parsed = extractJsonObject<{
         reply_zh?: string;
         agreement_en?: string | null;
+        supersedes?: unknown;
         updated_turn_plan_en?: string | null;
         in_game_callout_zh?: string | null;
       }>(res.text);
       if (parsed.reply_zh?.trim()) replyZh = parsed.reply_zh.trim();
+      if (Array.isArray(parsed.supersedes)) {
+        this.memoryStore.supersedeAgreements(gameId, parsed.supersedes.filter((n): n is number => Number.isInteger(n)));
+      }
       if (parsed.agreement_en && parsed.agreement_en.trim()) {
-        agreementAdded = parsed.agreement_en.trim();
+        agreementAdded = rigidDirective(parsed.agreement_en.trim());
         this.memoryStore.addAgreement(gameId, agreementAdded, userMessage);
       }
       if (parsed.updated_turn_plan_en && parsed.updated_turn_plan_en.trim()) {
@@ -696,6 +720,7 @@ You are the human player's cooperative AI teammate in Arkham Horror: The Card Ga
       confidence: outcome.confidence,
       escalationReason: outcome.escalationReason,
       reasoning: outcome.reasoningZh,
+      reasonEn: outcome.reasonEn,
       usage: outcome.usage,
       model: outcome.model,
       autoSubmitted,

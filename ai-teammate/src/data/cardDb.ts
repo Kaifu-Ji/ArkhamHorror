@@ -26,6 +26,7 @@ export interface CardEntry {
   skill_agility?: number;
   skill_wild?: number;
   health?: number | null;
+  health_per_investigator?: boolean;
   sanity?: number | null;
   shroud?: number | null;
   clues?: number | null;

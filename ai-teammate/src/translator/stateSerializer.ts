@@ -11,6 +11,7 @@ import { CardDb, normalizeCardCode } from '../data/cardDb.js';
 import { selectRelevantKeywords, type KeywordRule } from '../data/knowledge.js';
 import { collectCoachHints, type CoachHint } from '../brain/coachRules.js';
 import { toTokenRecord, tokenCount } from './tokens.js';
+import { enemyNumbers, gameValue } from './enemyNumbers.js';
 import { attackRisk, investigatorLocationId, isInPlay, isLiveEnemy, tacticalHighlights, testOdds, totalBoardDoom, unwrapCardContents } from './tacticalSignals.js';
 import { deckAwareness } from './deckAwareness.js';
 import { presetForDeck } from '../data/presetDecks.js';
@@ -215,14 +216,6 @@ function formatLogPartEn(part: unknown, db: CardDb): string {
   }
 }
 
-function gameValue(value: unknown, playerCount: number): number | undefined {
-  if (!value || typeof value !== 'object' || !('tag' in value) || !('contents' in value)) return;
-  const n = value.contents;
-  if (typeof n === 'number' && value.tag === 'Static') return n;
-  if (typeof n === 'number' && value.tag === 'PerPlayer') return n * playerCount;
-  if (Array.isArray(n) && value.tag === 'StaticWithPerPlayer') return n[0] + n[1] * playerCount;
-  if (Array.isArray(n) && value.tag === 'ByPlayerCount') return n[playerCount - 1];
-}
 
 export function serializeGameState(
   game: RawGame,
@@ -523,7 +516,7 @@ export function serializeGameState(
     if (engaged.length > 0) {
       const eStrs = engaged.map((e) => {
         trackCard(e.cardCode);
-        return formatEnemyBriefEn(e, db, corpusParts);
+        return formatEnemyBriefEn(e, game, db, corpusParts);
       });
       invLines.push(`Engaged Enemies: ${eStrs.join('; ')}`);
     }
@@ -624,7 +617,7 @@ export function serializeGameState(
       const engagedNames = (e.engagedInvestigators ?? []).map((iid) =>
         game.investigators[iid] ? db.getCardNameEn(game.investigators[iid].cardCode) : iid,
       );
-      const brief = formatEnemyBriefEn(e, db, corpusParts);
+      const brief = formatEnemyBriefEn(e, game, db, corpusParts);
       const victory = db.getCardEn(e.cardCode)?.victory;
       lines.push(
         `- ${brief} | At: ${locName} | ${e.exhausted ? 'Exhausted' : 'Ready'}${engagedNames.length ? `, Engaged with ${engagedNames.join(', ')}` : ', Unengaged'}${victory ? ` | Victory ${victory}` : ''}`,
@@ -696,7 +689,7 @@ export function serializeGameState(
       ? computeSkillTestWinRate(game.skillTest)?.summaryEn
       : '',
     allEnemies.length > 0
-      ? `Enemies: ${allEnemies.map((e) => `${db.getCardNameEn(e.cardCode)}(F${e.modifiedFight ?? '?'}/HP${(e.modifiedHealth ?? 0) - tokenCount(e.tokens, 'Damage')}/E${e.modifiedEvade ?? '?'}${e.exhausted ? ',Exh' : ''})`).join('; ')}`
+      ? `Enemies: ${allEnemies.map((e) => { const n = enemyNumbers(e, game, db); return `${db.getCardNameEn(e.cardCode)}(F${n.fight ?? '?'}/HP${n.remaining ?? '?'}/E${n.evade ?? '?'}${e.exhausted ? ',Exh' : ''})`; }).join('; ')}`
       : 'Enemies: None',
   ].filter(Boolean);
 
@@ -708,7 +701,8 @@ export function serializeGameState(
     !game.inAction &&
     !game.skillTest;
 
-  const round = game.roundCount ?? observedRound ?? game.undoRoundStep;
+  // undoRoundStep is an engine step index (it grows every few answers), never a round number.
+  const round = game.roundCount ?? (observedRound && observedRound > 0 ? observedRound : undefined);
   const table = roster.filter(isInPlay).sort((a, b) => a.id.localeCompare(b.id));
   const critical = table.filter((i) =>
     i.health - tokenCount(i.tokens, 'Damage') <= 2 || i.sanity - tokenCount(i.tokens, 'Horror') <= 2 ||
@@ -770,14 +764,14 @@ export function serializeGameState(
   };
 }
 
-function formatEnemyBriefEn(e: RawEnemy, db: CardDb, corpusParts: string[]): string {
+function formatEnemyBriefEn(e: RawEnemy, game: RawGame, db: CardDb, corpusParts: string[]): string {
   const name = db.getCardNameEn(e.cardCode);
-  const dmg = tokenCount(e.tokens, 'Damage');
   const doom = tokenCount(e.tokens, 'Doom');
-  const maxHp = e.modifiedHealth ?? e.printedHealth ?? db.getCardEn(e.cardCode)?.health ?? null;
-  const remHp = maxHp !== null ? Math.max(0, maxHp - dmg) : '?';
-  const fight = e.modifiedFight ?? e.printedFight ?? db.getCardEn(e.cardCode)?.enemy_fight ?? '?';
-  const evade = e.modifiedEvade ?? e.printedEvade ?? db.getCardEn(e.cardCode)?.enemy_evade ?? '?';
+  const n = enemyNumbers(e, game, db);
+  const maxHp = n.health;
+  const remHp = n.remaining ?? '?';
+  const fight = n.fight ?? '?';
+  const evade = n.evade ?? '?';
   const hDmg = e.healthDamage ?? db.getCardEn(e.cardCode)?.enemy_damage ?? 0;
   const sDmg = e.sanityDamage ?? db.getCardEn(e.cardCode)?.enemy_horror ?? 0;
   const text = db.getCardTextEn(e.cardCode);

@@ -107,6 +107,8 @@ export interface DecisionLogEntry {
   confidence: number | null;
   escalationReason: string | null;
   reasoning: string;
+  /** Internal English rationale from the deciding tier (L2 reason_en / engine reason). */
+  reasonEn?: string;
   usage: TokenUsage | null;
   model: string | null;
   autoSubmitted: boolean;
@@ -119,6 +121,8 @@ export interface PendingSuggestion {
   options: Array<{ index: number; label: string; detail?: string }>;
   recommendedLabel: string;
   reasoning: string;
+  /** Internal English rationale from the deciding tier (L2 reason_en / engine reason). */
+  reasonEn?: string;
   tier: BrainTier;
   confidence: number | null;
   answerPayload: AnswerPayload;

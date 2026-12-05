@@ -1,6 +1,7 @@
 import type { CardDb, CardEntry } from '../data/cardDb.js';
 import type { RawCard, RawCardContents, RawEnemy, RawGame, RawInvestigator, RawSkillTestValueBreakdown } from '../types/arkham.js';
 import { tokenCount } from './tokens.js';
+import { enemyNumbers } from './enemyNumbers.js';
 
 export function unwrapCardContents(card: RawCard): RawCardContents {
   if (!('contents' in card)) return card;
@@ -244,8 +245,8 @@ export function tacticalHighlights(game: RawGame, self: RawInvestigator, db: Car
     const damage = 1 + Number(bonus[1]);
     if (/\b(?:if|for each|instead|may|up to|or)\b/i.test(fight)) return [`${card?.name}: up to ${damage} printed damage/hit; check its conditions`];
     const kills = engaged.flatMap((e) => {
-      const hp = e.modifiedHealth ?? e.printedHealth;
-      return hp == null ? [] : [`${db.getCardNameEn(e.cardCode)} ${Math.ceil(remaining(hp, tokenCount(e.tokens, 'Damage')) / damage)} hits`];
+      const left = enemyNumbers(e, game, db).remaining;
+      return left == null ? [] : [`${db.getCardNameEn(e.cardCode)} ${Math.ceil(left / damage)} hits`];
     });
     return [`${card?.name}: ${damage} damage/hit before modifiers${kills.length ? ` (${kills.join(', ')})` : ''}`];
   });

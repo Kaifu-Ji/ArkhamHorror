@@ -141,7 +141,7 @@ export class TacticalMemoryStore {
 
   addAgreement(gameId: string, summary: string, sourceMessage: string): TacticalAgreement {
     const mem = this.getOrCreate(gameId);
-    const trimmed = summary.trim();
+    const trimmed = isEnglishOnly(summary) ? rigidDirective(summary) : summary.trim();
     // Deduplicate identical active agreements
     const existing = mem.agreements.find((a) => a.active && a.summary === trimmed);
     if (existing) return existing;
@@ -161,6 +161,21 @@ export class TacticalMemoryStore {
     }
     this.save(mem);
     return agreement;
+  }
+
+  /** Deactivates the listed active agreements (1-based positions as shown by activeAgreements). */
+  supersedeAgreements(gameId: string, positions: number[]): string[] {
+    const mem = this.getOrCreate(gameId);
+    const active = mem.agreements.filter((a) => a.active);
+    const dropped = positions.flatMap((p) => active[p - 1] ? [active[p - 1]] : []);
+    for (const a of dropped) a.active = false;
+    if (dropped.length) this.save(mem);
+    return dropped.map((a) => a.summary);
+  }
+
+  /** Live human orders for decision prompts: English only, oldest first. */
+  humanDirectives(gameId: string): string[] {
+    return this.getOrCreate(gameId).agreements.filter((a) => a.active && isEnglishOnly(a.summary)).map((a) => a.summary);
   }
 
   clearAgreements(gameId: string): void {
@@ -288,10 +303,9 @@ export class TacticalMemoryStore {
         (!mem.activeTurnPlanBoardKey || boardKey === mem.activeTurnPlanBoardKey)) {
       parts.push(`## Provisional turn plan (follow only while the current board still allows it)\n${mem.activeTurnPlan}`);
     }
-    if (activeAgreements.length > 0) {
-      parts.push(
-        `## Agreements with the human teammate (high priority)\n${activeAgreements.map((a) => `- ${a.summary}`).join('\n')}`,
-      );
+    // Decision prompts render human orders in a dedicated block next to the legal options; chat sees them here.
+    if (includeChineseChat && activeAgreements.length > 0) {
+      parts.push(`## Active agreements with the human teammate (numbered)\n${activeAgreements.map((a, i) => `[${i + 1}] ${a.summary}`).join('\n')}`);
     }
     const availableChat = (partnerCanAct ? mem.chatHistory : mem.chatHistory.filter((message) => !message.fromAiPartner))
       .filter((message) => includeChineseChat || isEnglishOnly(message.content));
@@ -318,3 +332,4 @@ export function isEnglishOnly(text: string) {
   return !/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/.test(text);
 }
 import { replaceFile } from '../data/replaceFile.js';
+import { rigidDirective } from '../brain/directives.js';

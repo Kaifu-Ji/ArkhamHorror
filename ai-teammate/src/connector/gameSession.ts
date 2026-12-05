@@ -13,6 +13,7 @@ import { CardDb } from '../data/cardDb.js';
 import { getPresetDeck, recommendPartnerDeck } from '../data/presetDecks.js';
 import { serializeGameState, type SerializedGameState } from '../translator/stateSerializer.js';
 import { decideLive } from '../brain/liveDecision.js';
+import { RoundTracker } from '../translator/roundTracker.js';
 import { SharedBlackboard } from '../brain/heuristic/blackboard.js';
 import { formatQuestion, type FormattedQuestion } from '../translator/choiceFormatter.js';
 import { DecisionRouter } from '../brain/decisionRouter.js';
@@ -57,6 +58,7 @@ export class AiGameSession {
   private notifiedWaitingForPartnerDeck = false;
   private readonly narrator = new TurnNarrator();
   private readonly blackboard = new SharedBlackboard();
+  private readonly rounds = new RoundTracker();
 
   constructor(
     readonly gameId: string,
@@ -415,7 +417,7 @@ export class AiGameSession {
     this.lastScenarioSteps = game.scenarioSteps;
 
     if (this.playerId) {
-      this.latestState = serializeGameState(game, this.playerId, this.db, this.selectedDeck);
+      this.latestState = serializeGameState(game, this.playerId, this.db, this.selectedDeck, this.rounds.observe(game));
       this.memoryStore.updateIdentity(this.gameId, {
         scenarioName: this.latestState.scenarioNameZh,
         aiInvestigatorCode: this.latestState.aiInvestigatorCode ?? undefined,
@@ -492,7 +494,7 @@ export class AiGameSession {
     this.handlingQuestionKey = qKey;
 
     try {
-      const state = this.latestState ?? serializeGameState(game, this.playerId, this.db, this.selectedDeck);
+      const state = this.latestState ?? serializeGameState(game, this.playerId, this.db, this.selectedDeck, this.rounds.observe(game));
       const formatted = formatQuestion(rawQuestion, game, this.playerId, this.db);
 
       // 1. Unsupported rare Question -> pause gracefully, notify user, never soft-lock

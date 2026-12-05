@@ -218,6 +218,7 @@ test('decideLive: heuristic mode never calls the router; full mode routes throug
       return { tier: 'L2', answerPayload: q.buildAnswer(1), selectedLabelZh: 'x', reasoningZh: 'x', confidence: null, escalationReason: null, latencyMs: 0, usage: null, model: 'm' };
     },
     escalate: async () => { throw new Error('unexpected'); },
+    humanDirectives: () => [],
   } as unknown as import('../src/brain/decisionRouter.js').DecisionRouter;
   const base = { router, memoryId: 'g', game, playerId: 'p1', db, state: {} as SerializedGameState, question: q, autoSubmitted: true, blackboard: new SharedBlackboard() };
   const h = await decideLive({ ...base, mode: 'heuristic' });

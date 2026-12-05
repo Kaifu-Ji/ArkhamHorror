@@ -47,7 +47,7 @@ export function buildHeatmap(game: RawGame, me: RawInvestigator, db: CardDb, fac
     const investigateOdds = passProbability(faces, intellect, shroud, model);
     let threat = 0, enemyValue = 0;
     for (const enemy of enemiesAt(game, loc.id)) {
-      const s = enemyStats(enemy, db);
+      const s = enemyStats(enemy, db, game);
       const t = enemyThreat(enemy, db);
       const engagedMate = mates.some((m) => isEngaged(enemy, m));
       if (isEngaged(enemy, me)) continue;
@@ -63,7 +63,7 @@ export function buildHeatmap(game: RawGame, me: RawInvestigator, db: CardDb, fac
     let hunterRisk = 0;
     for (const connected of loc.connectedLocations ?? []) {
       for (const enemy of enemiesAt(game, connected)) {
-        const s = enemyStats(enemy, db);
+        const s = enemyStats(enemy, db, game);
         if (s.hunter && !enemy.exhausted && !enemy.engagedInvestigators?.length) hunterRisk += s.damage + s.horror;
       }
     }

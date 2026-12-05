@@ -6,6 +6,7 @@ import type { BrainDecisionOutcome, DecisionRouter, DecisionRouterHooks, EngineA
 import { SharedBlackboard } from './heuristic/blackboard.js';
 import { escalationTrigger, tacticalBrief } from './heuristic/escalation.js';
 import { decideHeuristic } from './heuristic/heuristicEngine.js';
+import { applyHumanProhibitions } from './directives.js';
 
 export type LiveDecisionMode = 'full' | 'hybrid' | 'heuristic';
 
@@ -45,7 +46,10 @@ function engineOutcome(question: FormattedQuestion, d: NonNullable<ReturnType<ty
  * - heuristic: engine only (0 ms, $0).
  */
 export async function decideLive(input: LiveDecisionInput): Promise<BrainDecisionOutcome> {
-  const { mode, router, memoryId, game, playerId, db, state, question, autoSubmitted, blackboard, hooks } = input;
+  const { mode, router, memoryId, game, playerId, db, state, autoSubmitted, blackboard, hooks } = input;
+  // Human prohibitions are hard constraints in every mode (the router enforces them again for full mode).
+  const question = input.question.kind === 'choice'
+    ? applyHumanProhibitions(input.question, router.humanDirectives(memoryId)).question : input.question;
   const engine = (q: FormattedQuestion): EngineAdvice | null => {
     const d = decideHeuristic({ game, playerId, question: q, db, blackboard, record: false });
     return d ? { answerIndex: d.answerPayload.tag === 'Answer' ? d.answerPayload.contents.choice : null, notesEn: '' } : null;

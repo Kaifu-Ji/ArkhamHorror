@@ -248,7 +248,7 @@ function rankChoice(scored: Array<{ opt: FormattedOption; score: number; why: st
 function fightValue(ctx: Ctx, enemyId: string, combatBonus: number, damageBonus: number, opts: { limited?: boolean; event?: boolean; skill?: Skill } = {}) {
   const enemy = ctx.game.enemies[enemyId];
   if (!enemy) return { score: -5, why: 'unknown enemy' };
-  const s = enemyStats(enemy, ctx.db);
+  const s = enemyStats(enemy, ctx.db, ctx.game);
   const skill = skillValue(ctx.me, opts.skill ?? 'combat') + combatBonus;
   const p = passProbability(ctx.faces, skill, s.fight, ctx.model);
   const dmg = 1 + damageBonus;
@@ -275,7 +275,7 @@ function fightValue(ctx: Ctx, enemyId: string, combatBonus: number, damageBonus:
 function evadeValue(ctx: Ctx, enemyId: string, agilityBonus: number) {
   const enemy = ctx.game.enemies[enemyId];
   if (!enemy || !isEngaged(enemy, ctx.me)) return { score: -3, why: 'evade without engagement' };
-  const s = enemyStats(enemy, ctx.db);
+  const s = enemyStats(enemy, ctx.db, ctx.game);
   const p = passProbability(ctx.faces, skillValue(ctx.me, 'agility') + agilityBonus, s.evade, ctx.model);
   const bestFight = passProbability(ctx.faces, skillValue(ctx.me, 'combat') + (hasWeaponInPlay(ctx.game, ctx.me, ctx.db) ? 1 : 0), s.fight, ctx.model);
   const threat = enemyThreat(enemy, ctx.db);
@@ -295,7 +295,7 @@ function engageValue(ctx: Ctx, enemyId: string) {
   if (enemy.exhausted) return { score: -4, why: 'exhausted enemy is harmless until it readies' };
   {
     // Never volunteer to take an attack that leaves us at or below one health/sanity.
-    const s = enemyStats(enemy, ctx.db);
+    const s = enemyStats(enemy, ctx.db, ctx.game);
     if (remainingHealth(ctx.me) - s.damage <= 1 || remainingSanity(ctx.me) - s.horror <= 1) return { score: -25, why: 'engaging would leave me one hit from defeat' };
   }
   const mates = teammates(ctx.game, ctx.me).filter((m) => isEngaged(enemy, m));
@@ -636,7 +636,7 @@ function scoreWindow(ctx: Ctx, infos: Info[]) {
       return { opt, score: 4, why: 'reaction' };
     }
     if (/Discard [^:]+: Deal (\d+) damage to an enemy/i.test(text)) {
-      const kill = enemiesAt(ctx.game, ctx.here).some((e) => enemyStats(e, ctx.db).hp <= 1);
+      const kill = enemiesAt(ctx.game, ctx.here).some((e) => enemyStats(e, ctx.db, ctx.game).hp <= 1);
       return { opt, score: kill || incomingAttack(ctx.game, ctx.me, ctx.db).lethal ? 10 : -3, why: 'sacrifice for damage' };
     }
     if (info.isAct) return { opt, score: 60, why: 'advance scenario' };
@@ -724,7 +724,7 @@ function scoreGeneric(ctx: Ctx, q: FormattedChoiceQuestion, infos: Info[]) {
     }
     if (info.enemyId && ctx.game.enemies[info.enemyId]) {
       const e = ctx.game.enemies[info.enemyId];
-      const s = enemyStats(e, ctx.db);
+      const s = enemyStats(e, ctx.db, ctx.game);
       return { opt, score: (isEngaged(e, ctx.me) ? 10 : 0) + enemyThreat(e, ctx.db) - s.hp * 0.5 + order, why: 'enemy target' };
     }
     if (info.locationId && ctx.game.locations[info.locationId] && info.act !== 'move') {

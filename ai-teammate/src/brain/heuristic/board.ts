@@ -1,5 +1,6 @@
 import type { CardDb, CardEntry } from '../../data/cardDb.js';
 import { tokenCount } from '../../translator/tokens.js';
+import { enemyNumbers } from '../../translator/enemyNumbers.js';
 import { enemyLocationId, investigatorLocationId, isEngaged, isInPlay, isLiveEnemy } from '../../translator/tacticalSignals.js';
 import type { RawAsset, RawEnemy, RawGame, RawInvestigator, RawLocation } from '../../types/arkham.js';
 
@@ -65,22 +66,24 @@ export function keywords(db: CardDb, code: string) {
   return (cardText(db, code).split('\n', 1)[0] ?? '');
 }
 
-export function enemyRemainingHp(enemy: RawEnemy, db: CardDb) {
+export function enemyRemainingHp(enemy: RawEnemy, db: CardDb, game?: RawGame) {
+  if (game) return Math.max(1, enemyNumbers(enemy, game, db).remaining ?? 3);
   const card = db.getCardEn(enemy.cardCode);
   const hp = enemy.modifiedHealth ?? enemy.printedHealth ?? card?.health ?? 3;
   return Math.max(1, hp - tokenCount(enemy.tokens, 'Damage'));
 }
 
-export function enemyStats(enemy: RawEnemy, db: CardDb) {
+export function enemyStats(enemy: RawEnemy, db: CardDb, game?: RawGame) {
   const card = db.getCardEn(enemy.cardCode);
+  const n = game ? enemyNumbers(enemy, game, db) : undefined;
   const kw = keywords(db, enemy.cardCode);
   const text = card?.text ?? '';
   return {
-    fight: enemy.modifiedFight ?? enemy.printedFight ?? card?.enemy_fight ?? 3,
-    evade: enemy.modifiedEvade ?? enemy.printedEvade ?? card?.enemy_evade ?? 3,
+    fight: n?.fight ?? enemy.modifiedFight ?? enemy.printedFight ?? card?.enemy_fight ?? 3,
+    evade: n?.evade ?? enemy.modifiedEvade ?? enemy.printedEvade ?? card?.enemy_evade ?? 3,
     damage: enemy.healthDamage ?? card?.enemy_damage ?? 1,
     horror: enemy.sanityDamage ?? card?.enemy_horror ?? 1,
-    hp: enemyRemainingHp(enemy, db),
+    hp: enemyRemainingHp(enemy, db, game),
     hunter: /\bHunter\b/i.test(kw),
     retaliate: /\bRetaliate\b/i.test(kw),
     alert: /\bAlert\b/i.test(kw),
@@ -128,7 +131,7 @@ export function incomingAttack(game: RawGame, inv: RawInvestigator, db: CardDb) 
   let damage = 0, horror = 0;
   for (const enemy of engagedWith(game, inv)) {
     if (enemy.exhausted) continue;
-    const s = enemyStats(enemy, db);
+    const s = enemyStats(enemy, db, game);
     damage += s.damage;
     horror += s.horror;
   }

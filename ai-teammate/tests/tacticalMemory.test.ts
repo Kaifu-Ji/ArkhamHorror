@@ -34,7 +34,7 @@ test('TacticalMemoryStore persists playbook, agreements, turn plan, and chat his
     assert.equal(loaded.chatHistory.length, 2);
 
     const promptText = store2.formatForPrompt('game-42', false);
-    assert.match(promptText, /Protect Daisy first/);
+    assert.deepEqual(store2.humanDirectives('game-42'), ['Protect Daisy first; clear enemies at her location']);
     assert.match(promptText, /Play Machete/);
     assert.ok(!/[\u3400-\u9fff]/.test(promptText), 'decision prompt memory is English-only');
     assert.match(store2.formatForPrompt('game-42', false, undefined, true, undefined, true), /## Recent chat[\s\S]*先帮我清怪/);

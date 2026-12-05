@@ -12,6 +12,7 @@ import { serializeGameState, type SerializedGameState } from '../translator/stat
 import type { AnswerPayload, ArkhamDBDecklist } from '../types/arkham.js';
 import type { PlayMode } from '../types/ai.js';
 import { blackboardFor, decideLive } from '../brain/liveDecision.js';
+import { RoundTracker } from '../translator/roundTracker.js';
 import type { SharedBlackboard } from '../brain/heuristic/blackboard.js';
 import { object, type LanRoomInfo } from './lanDiscovery.js';
 import { LanLink } from './lanLink.js';
@@ -58,6 +59,7 @@ export class LanSession extends EventEmitter {
   readonly peerId = `lan-${randomBytes(6).toString('hex')}`;
   private readonly narrator = new TurnNarrator();
   private readonly blackboards = new Map<string, SharedBlackboard>();
+  private readonly rounds = new RoundTracker();
   private readonly pending = new Map<number, {
     method: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; acked?: boolean;
   }>();
@@ -421,7 +423,8 @@ export class LanSession extends EventEmitter {
       this.invalidate();
       if (this.answered !== this.key) this.answered = undefined;
     }
-    this.state = serializeGameState(table.game, table.player, this.db);
+    const observed = this.rounds.observe(table.game);
+    this.state = serializeGameState(table.game, table.player, this.db, this.preset?.decklist, table.round > 0 ? table.round : observed);
     const flushed = this.narrator.observeGame(table.game, table.player, this.db);
     if (flushed) this.memory.appendTurnSummary(this.memoryId, flushed);
     this.publish();

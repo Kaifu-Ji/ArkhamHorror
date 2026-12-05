@@ -12,6 +12,7 @@ import type {
 } from '../types/arkham.js';
 import { CardDb, cleanCardText, normalizeCardCode, type CardEntry } from '../data/cardDb.js';
 import { tokenCount } from './tokens.js';
+import { enemyNumbers } from './enemyNumbers.js';
 import { attackCapacity, attackRisk, baseActionOdds, enemyLocationId, investigatorLocationId, isEngaged, isInPlay, isLiveEnemy, locationPressure, testOdds, unwrapCardContents } from './tacticalSignals.js';
 
 export type QuestionCategory =
@@ -656,11 +657,11 @@ function describeTarget(
       if (e) {
         const nameEn = db.getCardNameEn(e.cardCode);
         const nameZh = db.getCardNameZh(e.cardCode);
-        const hp = e.modifiedHealth ?? e.printedHealth ?? db.getCardEn(e.cardCode)?.health ?? '?';
-        const dmg = tokenCount(e.tokens, 'Damage');
+        const n = enemyNumbers(e, game, db);
+        const hp = n.health ?? '?', dmg = n.damage, fv = n.fight ?? '?', ev = n.evade ?? '?';
         return {
-          labelEn: `${prefixEn}Enemy: ${nameEn} (Fight ${e.modifiedFight ?? '?'}, Dmg ${dmg}/${hp}, Evade ${e.modifiedEvade ?? '?'})${sufEn}`,
-          labelZh: `${prefixZh}敌人：${nameZh}（攻${e.modifiedFight ?? '?'}/已伤${dmg}/${hp}/闪${e.modifiedEvade ?? '?'}）${sufZh}`,
+          labelEn: `${prefixEn}Enemy: ${nameEn} (Fight ${fv}, Dmg ${dmg}/${hp}, Evade ${ev})${sufEn}`,
+          labelZh: `${prefixZh}敌人：${nameZh}（攻${fv}/已伤${dmg}/${hp}/闪${ev}）${sufZh}`,
           detailEn: db.getCardTextEn(e.cardCode) || undefined,
           kind,
         };
@@ -883,8 +884,9 @@ function annotateTactics(option: FormattedOption, msg: RawMessage, game: RawGame
     : skill?.endsWith('intellect') || investigate ? inv.modifiedIntellect ?? inv.intellect
     : skill?.endsWith('agility') || evade ? inv.modifiedAgility ?? inv.agility
     : inv.modifiedCombat ?? inv.combat;
-  const difficulty = fight ? enemy?.modifiedFight ?? enemy?.printedFight
-    : evade ? enemy?.modifiedEvade ?? enemy?.printedEvade
+  const enemyN = enemy ? enemyNumbers(enemy, game, db) : undefined;
+  const difficulty = fight ? enemyN?.fight
+    : evade ? enemyN?.evade
     : investigate && location?.revealed ? location.modifiedShroud ?? location.printedShroud : null;
   if (difficulty != null) {
     const odds = baseActionOdds(game, value, difficulty);
@@ -1061,11 +1063,12 @@ function formatMessageOption(
       const nameZh = e ? db.getCardNameZh(e.cardCode) : msg.enemyId ?? '敌人';
       const skillEn = msg.skillType ? ` using ${SKILL_EN[msg.skillType] ?? msg.skillType}` : '';
       const skillZh = msg.skillType ? `（用${SKILL_ZH[msg.skillType] ?? msg.skillType}）` : '';
-      const remHp = e ? (e.modifiedHealth ?? 0) - tokenCount(e.tokens, 'Damage') : '?';
+      const n = e ? enemyNumbers(e, game, db) : undefined;
+      const remHp = n?.remaining ?? '?';
       return {
         answerIndex,
-        labelEn: `Fight ${nameEn}${e ? ` [Fight ${e.modifiedFight ?? '?'}, RemHP ${remHp}]` : ''}${skillEn}`,
-        labelZh: `攻击敌人：${nameZh}${e ? `[攻${e.modifiedFight ?? '?'}/剩血${remHp}]` : ''}${skillZh}`,
+        labelEn: `Fight ${nameEn}${e ? ` [Fight ${n?.fight ?? '?'}, RemHP ${remHp}]` : ''}${skillEn}`,
+        labelZh: `攻击敌人：${nameZh}${e ? `[攻${n?.fight ?? '?'}/剩血${remHp}]` : ''}${skillZh}`,
         detailEn: e ? db.getCardTextEn(e.cardCode) || undefined : undefined,
         kind: 'action',
         rawTag: msg.tag,
@@ -1081,8 +1084,8 @@ function formatMessageOption(
       const skillZh = msg.skillType ? `（用${SKILL_ZH[msg.skillType] ?? msg.skillType}）` : '';
       return {
         answerIndex,
-        labelEn: `Evade ${nameEn}${e ? ` [Evade ${e.modifiedEvade ?? '?'}]` : ''}${skillEn}`,
-        labelZh: `躲避敌人：${nameZh}${e ? `[闪${e.modifiedEvade ?? '?'}]` : ''}${skillZh}`,
+        labelEn: `Evade ${nameEn}${e ? ` [Evade ${enemyNumbers(e, game, db).evade ?? '?'}]` : ''}${skillEn}`,
+        labelZh: `躲避敌人：${nameZh}${e ? `[闪${enemyNumbers(e, game, db).evade ?? '?'}]` : ''}${skillZh}`,
         detailEn: e ? db.getCardTextEn(e.cardCode) || undefined : undefined,
         kind: 'action',
         rawTag: msg.tag,

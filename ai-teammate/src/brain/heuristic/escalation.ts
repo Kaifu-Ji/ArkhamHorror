@@ -95,7 +95,7 @@ function modifierSummary(modifiers: unknown[] | undefined) {
 }
 
 function enemyLine(game: RawGame, db: CardDb, e: RawEnemy) {
-  const s = enemyStats(e, db);
+  const s = enemyStats(e, db, game);
   const kw = ['hunter', 'retaliate', 'alert', 'aloof', 'massive', 'elite'].filter((k) => s[k as keyof typeof s]).join('/');
   const loc = enemyLocationId(game, e);
   const engaged = Object.values(game.investigators).filter((i) => isEngaged(e, i)).map((i) => name(db, i.cardCode));
@@ -107,7 +107,7 @@ function enemyLine(game: RawGame, db: CardDb, e: RawEnemy) {
 
 /** What one attack from this enemy leaves each investigator with (engaging or staying engaged invites it). */
 function survivalLine(game: RawGame, db: CardDb, e: RawEnemy) {
-  const s = enemyStats(e, db);
+  const s = enemyStats(e, db, game);
   return Object.values(game.investigators).filter(isInPlay).map((i) => {
     const hp = remainingHealth(i) - s.damage, san = remainingSanity(i) - s.horror;
     return `if it attacks ${name(db, i.cardCode)}: HP ${hp} SAN ${san}${hp <= 0 || san <= 0 ? ' (DEFEATED unless soaked)' : hp <= 1 || san <= 1 ? ' (one more hit defeats)' : ''}`;
@@ -140,7 +140,7 @@ export function tacticalBrief(game: RawGame, me: RawInvestigator, db: CardDb): s
   if (local.length) lines.push('Other enemies at my location:', ...local.map((e) => `- ${enemyLine(game, db, e)}`));
   const odds: string[] = [];
   for (const e of [...key, ...local].slice(0, 4)) {
-    const s = enemyStats(e, db);
+    const s = enemyStats(e, db, game);
     odds.push(`fight ${name(db, e.cardCode)} ${Math.round(100 * passProbability(faces, skillValue(me, 'combat'), s.fight, model))}% / evade ${Math.round(100 * passProbability(faces, skillValue(me, 'agility'), s.evade, model))}%`);
   }
   const loc = here ? game.locations[here] : undefined;
