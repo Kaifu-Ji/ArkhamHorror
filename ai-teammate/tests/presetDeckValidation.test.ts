@@ -61,10 +61,16 @@ test('guided deck variants preserve main-deck size and do not share unique cards
       assert.equal(mainDeckSize, 30, preset.id);
       assert.ok(offClass <= 5, `${preset.id} splash limit`);
     }
-    return uniques;
+    return { id: preset.id, investigator: preset.investigatorCode, uniques };
   });
-  assert.equal(uniqueTitles.length, 2);
-  assert.deepEqual([...uniqueTitles[0]].filter((title) => uniqueTitles[1].has(title)), []);
+  assert.ok(uniqueTitles.some(({ id }) => id === 'rex-murphy-pro'));
+  // Only presets for different investigators can sit at the same table, so only they must not share unique cards.
+  for (const a of uniqueTitles) {
+    for (const b of uniqueTitles) {
+      if (a.investigator >= b.investigator) continue;
+      assert.deepEqual([...a.uniques].filter((title) => b.uniques.has(title)), [], `${a.id} vs ${b.id}`);
+    }
+  }
 });
 
 test('local engine validates all base decks and reachable upgrades', {
@@ -91,4 +97,44 @@ test('local engine validates all base decks and reachable upgrades', {
     }
     t.diagnostic(`${preset.id}: 1 base + ${decks.length - 1} upgrade variants`);
   }
+});
+
+test('rex-murphy-pro: exact Rex deckbuilding at base and along every upgrade budget', () => {
+  type Card = { code: string; type_code?: string; faction_code?: string; faction2_code?: string; xp?: number; real_traits?: string; traits?: string; permanent?: boolean };
+  const cards = new Map((JSON.parse(readFileSync(new URL('../../frontend/public/cards_en.json', import.meta.url), 'utf8')) as Card[]).map((c) => [c.code, c]));
+  const preset = PRESET_DECKS.find((p) => p.id === 'rex-murphy-pro')!;
+  assert.equal(preset.investigatorCode, '02002');
+  assert.match(preset.pilotingGuideEn ?? '', /Grim Memoir[\s\S]*Crack the Case[\s\S]*Deny Existence[\s\S]*"I've got a plan!"/);
+  assert.ok(!/[\u3400-\u9fff]/.test(preset.pilotingGuideEn ?? ''), 'piloting guide is English-only');
+  const tally = (slots: Record<string, number>) => {
+    let main = 0, fixed = 0, offClass = 0, fortune = 0;
+    for (const [code, n] of Object.entries(slots)) {
+      const card = cards.get(code);
+      assert.ok(card, `card ${code} exists in cards_en.json`);
+      if (['01000', '02008', '02009'].includes(code)) { fixed += n; continue; }
+      if (/\bFortune\b/i.test(card.real_traits ?? card.traits ?? '')) fortune += n;
+      if (!card.permanent) main += n;
+      if (![card.faction_code, card.faction2_code].some((f) => f === 'seeker' || f === 'neutral')) {
+        assert.equal(card.xp ?? 0, 0, `off-class ${code} must be level 0`);
+        offClass += n;
+      }
+    }
+    return { main, fixed, offClass, fortune };
+  };
+  assert.deepEqual(tally(preset.decklist.slots), { main: 30, fixed: 3, offClass: 5, fortune: 0 });
+  let previous = -1;
+  for (let xp = 0; xp <= 30; xp++) {
+    const { deck, spent, added } = planUpgrade(preset.decklist, xp);
+    assert.ok(spent <= xp && spent >= previous, `xp ${xp}: spent ${spent}`);
+    previous = spent;
+    const t = tally(deck.slots);
+    assert.deepEqual([t.main, t.fixed, t.fortune], [30, 3, 0], `xp ${xp}`);
+    assert.ok(t.offClass <= 5);
+    assert.ok(added.every((code) => cards.has(code)));
+  }
+  const full = planUpgrade(preset.decklist, 30);
+  assert.equal(full.spent, 23);
+  for (const code of ['02187', '02108', '02150', '01040', '02158', '60228', '05027', '03232']) assert.ok(full.deck.slots[code], `upgrade ${code} reached`);
+  assert.equal(full.deck.slots['60211'], undefined);
+  assert.equal(full.deck.slots['01037'], undefined);
 });
